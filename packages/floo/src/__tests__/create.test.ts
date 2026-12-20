@@ -100,3 +100,37 @@ describe('create', () => {
     expect(mockTerminate).toHaveBeenCalledWith('sb_9');
   });
 });
+
+describe('create from a preset', () => {
+  beforeEach(() => { mockFromId.mockReset(); vi.useFakeTimers(); });
+  afterEach(() => { vi.useRealTimers(); vi.unstubAllGlobals(); });
+
+  const answer = (status: number, body: unknown) => ({ ok: status < 300, status, json: async () => body });
+  const restarting = answer(503, { detail: { code: 'SANDBOX_HOST_RESTARTING', message: 'The sandbox\'s host is restarting for a release. The call was not made.' } });
+
+  it('makes the create again while floo says its host restarts', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(restarting)
+      .mockResolvedValueOnce(answer(201, { data: { id: 'sb_p' } }));
+    vi.stubGlobal('fetch', fetch);
+    const made = floo({ apiKey: 'k', appName: 'p1' }).sandbox.create({ preset: 'custom' } as any);
+    await vi.advanceTimersByTimeAsync(5_000);
+    await made;
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(mockFromId).toHaveBeenCalledWith('sb_p');
+  });
+
+  it('gives up after five minutes, and at once on any other refusal', async () => {
+    const fetch = vi.fn().mockResolvedValue(restarting);
+    vi.stubGlobal('fetch', fetch);
+    const made = floo({ apiKey: 'k', appName: 'p2' }).sandbox.create({ preset: 'custom' } as any);
+    const failed = expect(made).rejects.toThrow('floo preset create 503');
+    await vi.advanceTimersByTimeAsync(300_000);
+    await failed;
+
+    const refused = vi.fn().mockResolvedValue(answer(503, { detail: { code: 'SANDBOX_HOST_AWAY' } }));
+    vi.stubGlobal('fetch', refused);
+    await expect(floo({ apiKey: 'k', appName: 'p3' }).sandbox.create({ preset: 'custom' } as any)).rejects.toThrow('floo preset create 503');
+    expect(refused).toHaveBeenCalledTimes(1);
+  });
+});
