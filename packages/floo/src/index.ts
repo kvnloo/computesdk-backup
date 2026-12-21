@@ -36,23 +36,11 @@ const env = (key: string): string | undefined =>
   (typeof process !== 'undefined' ? process.env?.[key] : undefined) || undefined;
 
 export const FLOO_API_URL = 'https://api.getfloo.com';
-/** The default image's base: Node 22 with git, curl and openssl. */
-export const DEFAULT_IMAGE = 'node:22';
 /**
- * What the default image adds to `node:22`: iptables, ip and fusermount, and Docker (the
- * static 27.4.1 release, with wrappers that start dockerd on the first `docker` call). These are
- * the steps of floo's own default image, which every floo host builds before it takes
- * sandboxes, so a create from it builds nothing. Change them only with floo's.
+ * The default image: Node 22 with git, curl and openssl. Every floo host builds it before it
+ * takes sandboxes, so a default create builds nothing. For Docker, use `preset: 'docker'`.
  */
-export const DEFAULT_IMAGE_SETUP = [
-  "RUN apt-get update",
-  "RUN apt-get install -y iptables iproute2 fuse3 curl ca-certificates",
-  "RUN curl -fsSLo /tmp/docker.tgz https://download.docker.com/linux/static/stable/x86_64/docker-27.4.1.tgz && echo '9dc39fa726db525f22bd6861308a09f6c31a14de3e512ba1576a329b833798f5  /tmp/docker.tgz' | sha256sum -c - && tar -xzf /tmp/docker.tgz -C /usr/local/bin --strip-components=1 && rm /tmp/docker.tgz",
-  "RUN mkdir -p /usr/local/libexec/floo && mv /usr/local/bin/dockerd /usr/local/bin/docker /usr/local/libexec/floo/",
-  "RUN echo IyEvYmluL3NoCnNldCAtZQphZ2VudD0iSU5QVVQgISAtaSBldGgwIC1wIHRjcCAtLWRwb3J0IDcwNzAgLWogRFJPUCIKaXB0YWJsZXMgLXcgLUMgJGFnZW50IDI+L2Rldi9udWxsIHx8IGlwdGFibGVzIC13IC1JICRhZ2VudApzdG9yZT0vcHJvYy8xL3Jvb3QvcnVuL2Rpc2svZmxvby92YXIvbGliL2RvY2tlcgpta2RpciAtcCAiJHN0b3JlIiAvdmFyL2xpYi9kb2NrZXIKbW91bnRwb2ludCAtcSAvdmFyL2xpYi9kb2NrZXIgfHwgbW91bnQgLS1iaW5kICIkc3RvcmUiIC92YXIvbGliL2RvY2tlcgppZiBbICEgLWUgL2V0Yy9kb2NrZXIvZGFlbW9uLmpzb24gXTsgdGhlbgogIG10dT0kKGNhdCAvc3lzL2NsYXNzL25ldC9ldGgwL210dSkKICBicmlkZ2U9IntcImNvbS5kb2NrZXIubmV0d29yay5kcml2ZXIubXR1XCI6XCIkbXR1XCJ9IgogIG1rZGlyIC1wIC9ldGMvZG9ja2VyCiAgZWNobyAie1wiZmVhdHVyZXNcIjp7XCJjb250YWluZXJkLXNuYXBzaG90dGVyXCI6ZmFsc2V9LFwibXR1XCI6JG10dSwiXAoiXCJkZWZhdWx0LW5ldHdvcmstb3B0c1wiOntcImJyaWRnZVwiOiRicmlkZ2V9fSIgPi9ldGMvZG9ja2VyL2RhZW1vbi5qc29uCmZpCnJlYWw9L3Vzci9sb2NhbC9saWJleGVjL2Zsb28vZG9ja2VyZApyb290PSQoYXdrICcvIC0gb3ZlcmxheSBvdmVybGF5IC8ge3ByaW50ICQ1OyBleGl0fScgL3Byb2MvMS9tb3VudGluZm8pCmlubmVyPSd1bW91bnQgLWwgLy5mbG9vLW1hY2hpbmUgJiYgcm1kaXIgLy5mbG9vLW1hY2hpbmU7IGV4ZWMgIiQwIiAiJEAiJwpleGVjIGNocm9vdCAvcHJvYy8xL3Jvb3QgdW5zaGFyZSAtLW1vdW50IC0tcHJvcGFnYXRpb24gcHJpdmF0ZSAtLSAvYmluL3NoIC1jICcKICBjZCAiJDEiICYmIG1rZGlyIC1wIC5mbG9vLW1hY2hpbmUgJiYgcGl2b3Rfcm9vdCAuIC5mbG9vLW1hY2hpbmUgJiYKICBzaGlmdCAmJiBleGVjIC91c3Ivc2Jpbi9jaHJvb3QgLiAvYmluL3NoIC1jICIkMCIgIiRAIgonICIkaW5uZXIiICIkcm9vdCIgIiRyZWFsIiAiJEAiCg== | base64 -d >/usr/local/bin/dockerd",
-  "RUN echo IyEvYmluL3NoCnJlYWw9L3Vzci9sb2NhbC9saWJleGVjL2Zsb28vZG9ja2VyCmlmIFsgIiQoaWQgLXUpIiA9IDAgXSAmJiAhICIkcmVhbCIgaW5mbyA+L2Rldi9udWxsIDI+JjE7IHRoZW4KICBwaWQ9JChjYXQgL3Zhci9ydW4vZG9ja2VyLnBpZCAyPi9kZXYvbnVsbCkKICBpZiAhIHsgWyAtbiAiJHBpZCIgXSAmJiBraWxsIC0wICIkcGlkIiAyPi9kZXYvbnVsbDsgfTsgdGhlbgogICAgc2V0c2lkIC91c3IvbG9jYWwvYmluL2RvY2tlcmQgPC9kZXYvbnVsbCA+Pi92YXIvbG9nL2RvY2tlcmQubG9nIDI+JjEgJgogIGZpCiAgaT0wCiAgdW50aWwgIiRyZWFsIiBpbmZvID4vZGV2L251bGwgMj4mMTsgZG8KICAgIGk9JCgoaSArIDEpKQogICAgaWYgWyAiJGkiIC1nZSAzMDAgXTsgdGhlbgogICAgICBlY2hvICJkb2NrZXI6IGRvY2tlcmQgZGlkIG5vdCBzdGFydCBpbiAzMCBzLCBzZWUgL3Zhci9sb2cvZG9ja2VyZC5sb2ciID4mMgogICAgICBleGl0IDEKICAgIGZpCiAgICBzbGVlcCAwLjEKICBkb25lCmZpCmV4ZWMgIiRyZWFsIiAiJEAiCg== | base64 -d >/usr/local/bin/docker",
-  "RUN chmod 755 /usr/local/bin/dockerd /usr/local/bin/docker",
-];
+export const DEFAULT_IMAGE = 'node:22';
 const DEFAULT_TIMEOUT_MS = 15 * 60_000;
 
 /**
@@ -222,9 +210,7 @@ function looksLikeImageId(source: string): boolean {
 async function loadImage(client: FlooClient, source: string | undefined): Promise<any> {
   return source && looksLikeImageId(source)
     ? client.images.fromId(source)
-    : source
-      ? client.images.fromRegistry(source)
-      : client.images.fromRegistry(DEFAULT_IMAGE).dockerfileCommands(DEFAULT_IMAGE_SETUP);
+    : client.images.fromRegistry(source ?? DEFAULT_IMAGE);
 }
 
 /** The directory a command starts in, probed once per sandbox, so `writeFile('a.txt')` and
@@ -295,8 +281,7 @@ const _floo = defineProvider<any, any>({
           return made(await createFromPreset(config, options, preset));
         }
         const source: string | undefined = snapshotId || templateId || imageTag;
-        // The default image is not bare `node:22`, so it caches apart from an explicit one.
-        const cacheKey = source ?? '';
+        const cacheKey = source ?? DEFAULT_IMAGE;
         let image = config._imageCache.get(cacheKey);
         if (!image) {
           image = loadImage(client, source);

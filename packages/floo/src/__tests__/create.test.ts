@@ -33,7 +33,7 @@ vi.mock('floo-sandbox', () => {
   return { FlooClient, NotFoundError, SandboxFilesystemNotFoundError };
 });
 
-import { floo, DEFAULT_IMAGE, DEFAULT_IMAGE_SETUP } from '../index';
+import { floo, DEFAULT_IMAGE } from '../index';
 
 describe('create', () => {
   beforeEach(() => {
@@ -58,7 +58,6 @@ describe('create', () => {
   it('boots the default image and creates the app if missing', async () => {
     await floo({ apiKey: 'k', appName: 'a2' }).sandbox.create();
     expect(mockFromRegistry).toHaveBeenCalledWith(DEFAULT_IMAGE);
-    expect(mockCreate.mock.calls[0][1].commands).toEqual(DEFAULT_IMAGE_SETUP);
     expect(mockFromName).toHaveBeenCalledWith('a2', { createIfMissing: true });
   });
 
