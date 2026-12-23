@@ -14,11 +14,18 @@
  *   await sandbox.destroy();
  */
 
-import { defineProvider, escapeShellArg, resolveVolumeRef, isUnifiedVolumeMounts, withVolumeSettle, InstanceSizeError } from "@computesdk/provider";
-import type { InstanceSizeResolver } from "@computesdk/provider";
-import type { RunCommandOptions, CommandResult, InstanceInfo, CreateInstanceOptions, FileEntry } from "computesdk";
+import { defineProvider, escapeShellArg, resolveVolumeRef, isUnifiedVolumeMounts, withVolumeSettle } from "@computesdk/provider";
+import { luxorCommandLimit, LUXOR_MAX_INITIAL_LIFETIME_MS, luxorLifetime, luxorSizes, luxorPauseCapabilities } from "./metadata";
+import type { LuxorConfig } from "./metadata";
+
+export { luxorMetadata, tenkiMetadata } from "./metadata";
+export type { LuxorConfig, TenkiConfig } from "./metadata";
+import type { RunCommandOptions, CommandResult, InstanceInfo, CreateInstanceOptions, CreateTemplateOptions, FileEntry, ProcessRuntimeOptions, ProviderTemplateManager } from "computesdk";
 import {
   LuxorSandbox,
+  TemplateSpec,
+  type Template,
+  type TemplateBuild,
   Session,
   type SessionState,
   type CreateOptions,
@@ -28,34 +35,7 @@ import {
   stderrText,
 } from "@luxorai/sandbox";
 
-export interface LuxorConfig {
-  /** Luxor API key (lx_...; tk_... remains accepted). Falls back to LUXOR_API_KEY / LUXOR_AUTH_TOKEN, then LUXORAI_API_KEY / LUXORAI_AUTH_TOKEN, then TENKI_API_KEY / TENKI_AUTH_TOKEN. */
-  apiKey?: string;
-  /** API base URL. Falls back to LUXOR_API_ENDPOINT / LUXOR_API_URL, then LUXORAI_API_ENDPOINT / LUXORAI_API_URL, then TENKI_API_ENDPOINT / TENKI_API_URL, then the SDK default (https://api.luxor.ai). */
-  baseUrl?: string;
-  /** Workspace to create sandboxes in. Falls back to LUXOR_WORKSPACE_ID / LUXORAI_WORKSPACE_ID / TENKI_WORKSPACE_ID; workspace API keys infer it server-side. */
-  workspaceId?: string;
-  /** @deprecated Luxor no longer scopes sandboxes by project. */
-  projectId?: string;
-  /** Default runCommand timeout in milliseconds. */
-  timeout?: number;
-  /** Default sandbox resources applied at create() time. */
-  cpuCores?: number;
-  memoryMb?: number;
-  diskSizeGb?: number;
-  /**
-   * Guest account that commands and file calls act as, such as "root".
-   * Commands run with that account's uid, groups, HOME, USER and LOGNAME, and
-   * file calls get exactly its permissions (any path it can reach, not only the
-   * workdir). Unset or empty keeps the image's default user, whose file calls
-   * are scoped to the workdir. Needs a Luxor host and guest that support running
-   * as another user; older ones reject the call rather than ignore the option.
-   */
-  user?: string;
-}
 
-/** @deprecated Use {@link LuxorConfig}; Tenki is now Luxor. */
-export type TenkiConfig = LuxorConfig;
 
 // ---------------------------------------------------------------------------
 // Client resolution
@@ -66,6 +46,10 @@ export type TenkiConfig = LuxorConfig;
  * transport, so we memoize rather than reconnecting on every collection-level
  * call (create/getById/list/destroy).
  */
+
+/** One session.extend() adds at most 24h (@luxorai/sandbox README). */
+const MAX_EXTEND_PER_CALL_MS = 24 * 3_600_000;
+
 const clients = new Map<string, LuxorSandbox>();
 
 function firstEnv(...names: string[]): string | undefined {
@@ -101,14 +85,18 @@ function clientKey(config: LuxorConfig): string {
   return `${resolveApiKey(config)}::${resolveBaseUrl(config) ?? ''}`;
 }
 
+function newClient(config: LuxorConfig): LuxorSandbox {
+  return new LuxorSandbox({
+    authToken: resolveApiKey(config),
+    baseUrl: resolveBaseUrl(config),
+  });
+}
+
 function getClient(config: LuxorConfig): LuxorSandbox {
   const key = clientKey(config);
   let client = clients.get(key);
   if (!client) {
-    client = new LuxorSandbox({
-      authToken: resolveApiKey(config),
-      baseUrl: resolveBaseUrl(config),
-    });
+    client = newClient(config);
     clients.set(key, client);
   }
   return client;
@@ -213,7 +201,7 @@ function toCreateOptions(config: LuxorConfig, options?: CreateInstanceOptions): 
   }
   if (options?.templateId) opts.image = options.templateId;
   if (options?.snapshotId) opts.snapshotId = options.snapshotId;
-  if (options?.timeout) opts.maxDurationMs = options.timeout;
+  if (options?.timeout) opts.maxDurationMs = Math.min(options.timeout, LUXOR_MAX_INITIAL_LIFETIME_MS);
 
   // Resources: per-call override (via CreateInstanceOptions' index signature)
   // wins over provider-level defaults.
@@ -360,9 +348,12 @@ async function shellReadFile(session: Session, path: string): Promise<string> {
 }
 
 async function shellReaddir(session: Session, path: string): Promise<FileEntry[]> {
+  const list = `find ${shellQuote(path)} -mindepth 1 -maxdepth 1`;
+  // BusyBox find (Alpine) has no -printf; its stat prints the same fields, with whole-second times.
   const out = await shellOrThrow(
     session,
-    `find ${shellQuote(path)} -mindepth 1 -maxdepth 1 -printf '%y\\t%s\\t%T@\\t%f\\n'`,
+    `if find / -maxdepth 0 -printf '' 2>/dev/null; then ${list} -printf '%y\\t%s\\t%T@\\t%f\\n'; ` +
+      `else ${list} -exec stat -c '%F\t%s\t%Y\t%n' {} +; fi`,
   );
   return out
     .split("\n")
@@ -370,8 +361,8 @@ async function shellReaddir(session: Session, path: string): Promise<FileEntry[]
     .map((line) => {
       const [kind, size, mtime, ...name] = line.split("\t");
       return {
-        name: name.join("\t"),
-        type: kind === "d" ? ("directory" as const) : ("file" as const),
+        name: basename(name.join("\t")),
+        type: kind === "d" || kind === "directory" ? ("directory" as const) : ("file" as const),
         size: Number(size),
         modified: new Date(Number(mtime) * 1000),
       };
@@ -393,56 +384,105 @@ function basename(path: string): string {
   return idx >= 0 ? trimmed.slice(idx + 1) : trimmed;
 }
 
-// ---------------------------------------------------------------------------
-// Standard sizes
-// ---------------------------------------------------------------------------
+
+
+/** Adds `ms` to the session's deadline, in steps of at most 24 h; `extend(additionalMs)` adds to it. */
+async function addToSession(session: Session, ms: number): Promise<void> {
+  let remaining = Math.ceil(ms);
+  while (remaining > 0) {
+    const step = Math.min(remaining, MAX_EXTEND_PER_CALL_MS);
+    await session.extend(step);
+    remaining -= step;
+  }
+}
 
 /**
- * Luxor takes arbitrary per-create `cpuCores` (1-128) and even `memoryMb`
- * (128-524288), so every standard size maps to its exact profile. Starter
- * caps machines at 4 cores / 8 GB and Team at 16 / 64 GB; Enterprise lists
- * larger machines. The root disk mirrors the benchmarks platform's presets.
+ * `extendLifetime`: the deadline moves `ms` later. Session.extend(additionalMs) adds time to the current
+ * deadline ("Time added by one `extend` call | Up to 24 hours", https://luxor.ai/docs/sandbox/sessions#session-lifetime;
+ * @luxorai/sandbox dist/esm/session.d.ts). A sticky session has no deadline and is left as it is.
  */
-const SIZE_DISK_GB: Partial<Record<string, number>> = { sm: 5, md: 10, lg: 20, xl: 40 };
-/** luxor.ai/docs/sandbox/sessions: an unset `diskSizeGb` gets a 5 GiB root disk. */
-const DEFAULT_DISK_GB = 5;
+async function extendSession(session: Session, ms: number): Promise<void> {
+  if (await sessionDeadline(session) === null) return;
+  await addToSession(session, ms);
+}
 
-const luxorSizes: InstanceSizeResolver<LuxorConfig> = (config, profile, options) => {
-  const native = options as Record<string, unknown> | undefined;
-  for (const field of ["cpuCores", "memoryMb"]) {
-    if (native?.[field] !== undefined) {
-      throw new InstanceSizeError("conflict", `cannot combine sizeClass with ${field}`);
-    }
-  }
-  if (options?.snapshotId) {
-    return {
-      status: "unknown",
-      reason: "A Luxor snapshot restore resumes its source VM's memory; Luxor does not document restoring it at a different CPU/RAM size.",
-    };
-  }
-  const { vcpus, memoryMiB } = profile;
-  const callerDisk = native?.diskSizeGb;
-  if (callerDisk !== undefined && (typeof callerDisk !== "number" || !Number.isSafeInteger(callerDisk) || callerDisk <= 0)) {
-    throw new InstanceSizeError("invalid", "diskSizeGb must be a positive integer number of GiB");
-  }
-  const sizeDisk = SIZE_DISK_GB[profile.sizeClass];
-  const disk = (callerDisk as number | undefined) ?? sizeDisk ?? config.diskSizeGb ?? DEFAULT_DISK_GB;
-  return {
-    status: "supported",
-    nativeOptions: {
-      cpuCores: vcpus,
-      memoryMb: memoryMiB,
-      ...(callerDisk === undefined && sizeDisk !== undefined ? { diskSizeGb: sizeDisk } : {}),
-    },
-    resolved: { vcpus, memoryMiB, diskMiB: disk * 1024 },
-  };
-};
+/**
+ * The session's deadline, `timeoutAt` (@luxorai/sandbox dist/esm/session.d.ts), read fresh, as epoch ms.
+ * A sticky session has none: null. A non-sticky one without a readable `timeoutAt` is an error.
+ */
+async function sessionDeadline(session: Session): Promise<number | null> {
+  await session.refresh();
+  if (session.sticky) return null;
+  const at = session.timeoutAt instanceof Date ? session.timeoutAt.getTime() : NaN;
+  if (!Number.isFinite(at) || at <= 0) throw new Error(`Luxor did not report when session ${session.id} times out (timeoutAt).`);
+  return at;
+}
+
+async function getSessionExpiresAt(session: Session): Promise<Date | null> {
+  const at = await sessionDeadline(session);
+  return at === null ? null : new Date(at);
+}
+
+/** At create: extends until the deadline is at least now + `ms`. */
+async function extendSessionFromNow(session: Session, ms: number): Promise<void> {
+  await session.refresh();
+  if (session.sticky) return;
+  const deadline = session.timeoutAt.getTime();
+  const remaining = Math.ceil(deadline > 0 ? Date.now() + ms - deadline : ms);
+  if (remaining > 0) await addToSession(session, remaining);
+}
 
 // ---------------------------------------------------------------------------
 // Provider
 // ---------------------------------------------------------------------------
 
-const luxorProvider = defineProvider<Session, LuxorConfig>({
+export interface LuxorCreateTemplateOptions extends CreateTemplateOptions {
+  /** OCI image to import. */
+  image: string;
+  /** Replace the recipe of a same-named workspace template and rebuild it. */
+  replaceExisting?: boolean;
+}
+
+export interface LuxorTemplate {
+  id: string;
+  provider: "tenki";
+  name: string;
+  createdAt: Date;
+  /** Image the template builds; instances.create({ templateId }) takes this or `id`. */
+  imageRef?: string;
+  containerImageDigest?: string;
+}
+
+function toTemplate(template: Template, build = template.latestBuild): LuxorTemplate {
+  return {
+    id: template.id,
+    provider: "tenki",
+    name: template.name,
+    createdAt: template.createdAt,
+    imageRef: build?.image?.ref,
+    containerImageDigest: build?.provenance?.containerImageDigest,
+  };
+}
+
+const TEMPLATE_ID = /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
+
+/** Luxor boots image refs, not template ids. A bare template name is its ref in the caller's workspace. */
+async function templateImageRef(client: LuxorSandbox, templateId: string): Promise<string> {
+  const template = await client.getTemplate(templateId);
+  return template.latestBuild?.image?.ref || template.name;
+}
+
+// Template operations return plain data, so their transport can close as soon as the RPCs finish.
+async function withTemplateClient<T>(config: LuxorConfig, run: (client: LuxorSandbox) => Promise<T>): Promise<T> {
+  const client = newClient(config);
+  try {
+    return await run(client);
+  } finally {
+    client.close();
+  }
+}
+
+const luxorProvider = defineProvider<Session, LuxorConfig, LuxorTemplate>({
   // Keep the provider id stable: benchmark history, platform credentials, and
   // routing keys still use "tenki" for the same Luxor service.
   name: "tenki",
@@ -451,7 +491,25 @@ const luxorProvider = defineProvider<Session, LuxorConfig>({
     instances: {
       create: async (config, options) => {
         const client = getClient(config);
-        const session = await client.createAndWait(toCreateOptions(config, options));
+        const createOptions = toCreateOptions(config, options);
+        if (options?.templateId && TEMPLATE_ID.test(options.templateId)) {
+          createOptions.image = await templateImageRef(client, options.templateId);
+        }
+        const session = await client.createAndWait(createOptions);
+        if (options?.timeout !== undefined && options.timeout > LUXOR_MAX_INITIAL_LIFETIME_MS) {
+          try {
+            await extendSessionFromNow(session, options.timeout);
+          } catch (error) {
+            try {
+              await session.close();
+            } catch (cleanupError) {
+              if (!isMissingSession(cleanupError)) {
+                throw Object.assign(new Error(`Failed to extend and clean up Luxor session ${session.id}`), { cause: error, cleanupError });
+              }
+            }
+            throw error;
+          }
+        }
         return { instance: holdSession(session, config), instanceId: session.id };
       },
 
@@ -523,7 +581,13 @@ const luxorProvider = defineProvider<Session, LuxorConfig>({
         await sandbox.resume();
         if (sandbox.state !== "RUNNING") await sandbox.waitResumed();
       },
-      pauseCapabilities: { memory: true },
+      pauseCapabilities: luxorPauseCapabilities,
+
+      lifetime: luxorLifetime,
+
+      commandLimit: luxorCommandLimit,
+      extendLifetime: extendSession,
+      getExpiresAt: getSessionExpiresAt,
 
       attachVolume: async (sandbox, volume, mountPath) => {
         const ref = resolveVolumeRef(volume);
@@ -586,6 +650,61 @@ const luxorProvider = defineProvider<Session, LuxorConfig>({
       },
     },
 
+    template: {
+      create: async (config, options) => {
+        const { image, replaceExisting } = options as LuxorCreateTemplateOptions;
+        const name = options.name?.trim();
+        if (!name || !image?.trim()) {
+          throw new Error("Luxor template.create requires a name and an OCI image");
+        }
+        if (options.description !== undefined || options.metadata !== undefined) {
+          throw new Error("Luxor templates do not support description or metadata");
+        }
+        const workspaceId = resolveWorkspaceId(config);
+        const scope = workspaceId ? { workspaceId } : undefined;
+        const spec = new TemplateSpec().fromContainerImage(image.trim());
+        return withTemplateClient(config, async (client) => {
+          const existing = replaceExisting
+            ? (await client.listTemplates(scope)).find((template) => template.name === name)
+            : undefined;
+          const template = existing
+            ? await client.updateTemplate(existing, { spec })
+            : await client.createTemplate({ ...scope, name, spec });
+          let build: TemplateBuild | undefined;
+          try {
+            build = await client.buildTemplate(template);
+            build = await client.waitForTemplateBuild(build);
+            if (build.state !== "READY" || !build.image?.ref) {
+              throw new Error(`Luxor template build ${build.id} did not produce a bootable image: ${build.error || build.state}`);
+            }
+            return toTemplate(template, build);
+          } catch (error) {
+            if (!existing) {
+              try {
+                // Luxor refuses to delete a template while it builds, and to cancel a build that finished.
+                if (build) await client.cancelTemplateBuild(build.id).catch(() => {});
+                await client.deleteTemplate(template.id);
+              } catch (cleanupError) {
+                throw Object.assign(
+                  new Error(`Failed to build and clean up Luxor template ${template.id}`),
+                  { cause: error, cleanupError },
+                );
+              }
+            }
+            throw error;
+          }
+        });
+      },
+      list: (config, options) => withTemplateClient(config, async (client) => {
+        const workspaceId = resolveWorkspaceId(config);
+        const templates = await client.listTemplates(workspaceId ? { workspaceId } : undefined);
+        return templates.slice(0, options?.limit).map((template) => toTemplate(template));
+      }),
+      delete: (config, templateId) => withTemplateClient(config, async (client) => {
+        await client.deleteTemplate(templateId);
+      }),
+    },
+
     snapshot: {
       // Memory snapshots: the restore resumes running processes and keeps the
       // root filesystem, except /tmp, which Luxor empties on the source while
@@ -646,9 +765,17 @@ const luxorProvider = defineProvider<Session, LuxorConfig>({
   },
 });
 
-export const luxor = luxorProvider;
+export type LuxorProvider = Omit<ReturnType<typeof luxorProvider>, "template"> & {
+  readonly template: Omit<ProviderTemplateManager<LuxorTemplate, LuxorCreateTemplateOptions>, "create"> & {
+    create(options: LuxorCreateTemplateOptions): Promise<LuxorTemplate & { imageRef: string }>;
+  };
+};
+
+export function luxor(config: LuxorConfig & ProcessRuntimeOptions): LuxorProvider {
+  return luxorProvider(config) as LuxorProvider;
+}
 
 /** @deprecated Tenki is now Luxor; use {@link luxor}. The provider id remains "tenki" for compatibility. */
-export const tenki = luxorProvider;
+export const tenki = luxor;
 
 export default luxor;

@@ -6,11 +6,16 @@
 
 import { createHash, randomUUID } from 'node:crypto';
 
-import { SANDBOX_API_IMAGE, SANDBOX_API_PATH, SandboxInstance, Snapshot, VolumeInstance, deleteImage, deleteImageTag, getImage, getSandbox, initialize, listImages, listImageTags, settings } from '@blaxel/core';
+import { SANDBOX_API_IMAGE, SANDBOX_API_PATH, SandboxInstance, Snapshot, VolumeInstance, deleteImage, deleteImageTag, getImage, getSandbox, initialize, listImages, listImageTags, settings, updateSandbox } from '@blaxel/core';
 import type { ImageSummary as BlaxelImage, ImageTag as BlaxelImageTag } from '@blaxel/core';
-import { defineProvider, createConfigGate, createConfigStamp, resolveVolumeRef, isUnifiedVolumeMounts, withVolumeSettle, InstanceSizeError } from '@computesdk/provider';
+import { defineProvider, createConfigGate, createConfigStamp, lifetimeSeconds, resolveVolumeRef, isUnifiedVolumeMounts, withVolumeSettle } from '@computesdk/provider';
+import { blaxelLifetimeFor, blaxelCommandLimit, blaxelRegions, blaxelSizes, blaxelPauseCapabilities } from './metadata';
+import type { BlaxelConfig } from './metadata';
 
-import type { CommandResult, InstanceInfo, CreateInstanceOptions, InstanceSizeClass, FileEntry, RunCommandOptions, CreateSnapshotOptions, ListSnapshotsOptions, CreateTemplateOptions, ListTemplatesOptions } from '@computesdk/provider';
+export { BLAXEL_SIZE_MEMORY, blaxelMetadata } from './metadata';
+export type { BlaxelConfig } from './metadata';
+
+import type { CommandResult, InstanceInfo, CreateInstanceOptions, FileEntry, ProcessRuntimeOptions, RunCommandOptions, CreateSnapshotOptions, ListSnapshotsOptions, CreateTemplateOptions, ListTemplatesOptions } from '@computesdk/provider';
 
 /**
  * Blaxel rejects sandboxes with a ttl under 5 minutes
@@ -29,6 +34,26 @@ function toBlaxelTtl(timeoutMs: number | undefined, what: string): string | unde
 		`blaxel: ${what} ttl ${seconds}s is below the 5m provider minimum — raised to ${BLAXEL_MIN_TTL_SECONDS}s`
 	);
 	return `${BLAXEL_MIN_TTL_SECONDS}s`;
+}
+
+/**
+ * Replace a sandbox's runtime ttl/expires with `lifetime` (one of the two set),
+ * through the same read-and-write-back `SandboxInstance.updateTtl` does.
+ */
+async function setBlaxelLifetime(name: string, lifetime: { ttl?: string; expires?: Date }): Promise<void> {
+	const { data, error } = await getSandbox({ path: { sandboxName: name } });
+	if (error !== undefined || !data) throw new Error(`Failed to read Blaxel sandbox ${name}: ${describeError(error)}`);
+	const { ttl: _ttl, expires: _expires, ...runtime } = data.spec?.runtime ?? {};
+	const next = {
+		...runtime,
+		...(lifetime.ttl !== undefined && { ttl: lifetime.ttl }),
+		...(lifetime.expires !== undefined && { expires: lifetime.expires.toISOString() }),
+	};
+	const { error: updateError } = await updateSandbox({
+		path: { sandboxName: name },
+		body: { ...data, spec: { ...data.spec, runtime: next } },
+	});
+	if (updateError !== undefined) throw new Error(`Failed to set the lifetime of Blaxel sandbox ${name}: ${describeError(updateError)}`);
 }
 
 /**
@@ -84,24 +109,6 @@ function parseBlaxelTtl(ttl: unknown): number | undefined {
 		case 'm': return value * 60000;
 		default: return value * 3600000;
 	}
-}
-
-/**
- * Blaxel-specific configuration options
- */
-export interface BlaxelConfig {
-	/** Blaxel workspace ID - if not provided, will fallback to BL_WORKSPACE environment variable */
-	workspace?: string;
-	/** Blaxel API key - if not provided, will fallback to BL_API_KEY environment variable */
-	apiKey?: string;
-	/** Default image for sandboxes */
-	image?: string;
-	/** Default region for sandbox deployment */
-	region?: string;
-	/** Default memory allocation in MB */
-	memory?: number | 4096;
-	/** Default ports for sandbox */
-	ports?: number[] | [3000];
 }
 
 /**
@@ -164,49 +171,12 @@ function withBlaxelInstance<T>(sandbox: SandboxInstance, fn: () => Promise<T>): 
 }
 
 /**
- * Standard sizes as Blaxel `memory` (MB). Blaxel takes no CPU field: the API
- * reference allocates cores = memory / 2048. vCPU picks the class, so xs takes
- * the first 1-core shape (2048 MB, extra RAM); 1024 MB would be only 0.5 core.
- */
-export const BLAXEL_SIZE_MEMORY: Readonly<Partial<Record<InstanceSizeClass, number>>> = Object.freeze({
-	xs: 2048,
-	sm: 2048,
-	md: 4096,
-	lg: 8192,
-});
-
-const BLAXEL_UNMAPPED_SIZES: Readonly<Partial<Record<InstanceSizeClass, { status: 'unsupported' | 'unknown'; reason: string }>>> = Object.freeze({
-	...Object.fromEntries((['xl', '2xl', '3xl'] as const).map(sizeClass => [sizeClass, {
-		status: 'unknown' as const,
-		reason: 'Blaxel documents conflicting CPU for 16 GB and up (API reference: memory / 2048 cores; Sandboxes overview: 16 GB = 6 cores), so this size is not verified.',
-	}])),
-});
-
-/**
  * Create a Blaxel provider instance using the factory pattern
  */
-export const blaxel = defineProvider<SandboxInstance, BlaxelConfig, any, any>({
+export const blaxel = (config: BlaxelConfig & ProcessRuntimeOptions) => defineProvider<SandboxInstance, BlaxelConfig, any, any>({
 	name: 'blaxel',
-	// https://docs.blaxel.ai/Infrastructure/Regions
-	regions: {
-		support: (_config, options) => options?.sandboxId !== undefined || options?.snapshotId !== undefined
-			? { placement: 'unknown', regions: {}, reason: 'An existing Blaxel sandbox or snapshot fork keeps its own region; drop sandboxId/snapshotId to place by regionClass.' }
-			: { placement: 'selectable', regions: { 'us-east': ['us-was-1'], 'us-west': ['us-pdx-1'], 'eu-west': ['eu-lon-1'], 'eu-central': ['eu-fra-1'] } },
-		nativeOptions: region => ({ region }),
-	},
-	sizes: (_config, profile, options) => {
-		if ((options as { memory?: unknown } | undefined)?.memory !== undefined) {
-			throw new InstanceSizeError('conflict', 'cannot combine sizeClass with native Blaxel memory');
-		}
-		if (options?.snapshotId !== undefined || options?.sandboxId !== undefined) {
-			return { status: 'unsupported', reason: 'A Blaxel snapshot fork or existing sandbox keeps its own memory; drop snapshotId/sandboxId to create a sized sandbox.' };
-		}
-		const memory = BLAXEL_SIZE_MEMORY[profile.sizeClass];
-		if (memory === undefined) {
-			return BLAXEL_UNMAPPED_SIZES[profile.sizeClass] ?? { status: 'unknown', reason: 'No verified Blaxel memory for this standard size.' };
-		}
-		return { status: 'supported', nativeOptions: { memory }, resolved: { vcpus: memory / 2048, memoryMiB: memory } };
-	},
+	regions: blaxelRegions,
+	sizes: blaxelSizes,
 	methods: {
 		instances: {
 			// Collection operations (map to compute.sandbox.*)
@@ -285,6 +255,18 @@ export const blaxel = defineProvider<SandboxInstance, BlaxelConfig, any, any>({
 						envs: Object.entries(envs || {}).map(([envName, value]) => ({ name: envName, value: value as string })),
 					});
 					const createdName = forkResult.name || forkName;
+					// A fork keeps the source's ttl/expires (fork takes no lifetime
+					// field, @blaxel/core SnapshotForkOptions), so a create timeout is
+					// written onto the fork straight after. Without one the fork keeps
+					// the lifetime it was snapshotted with.
+					if (optTimeout !== undefined) {
+						try {
+							await setBlaxelLifetime(createdName, lifetime);
+						} catch (error) {
+							await SandboxInstance.delete(createdName).catch(() => {});
+							throw error;
+						}
+					}
 					sandbox = await SandboxInstance.get(createdName);
 					if (!sandbox) {
 						throw new Error(`Sandbox ${forkName} not found after forking snapshot ${snapshotId}`);
@@ -408,12 +390,51 @@ export const blaxel = defineProvider<SandboxInstance, BlaxelConfig, any, any>({
 					provider: 'blaxel',
 					status: convertSandboxStatus(sandbox.status),
 					createdAt: sandbox.metadata?.createdAt ? new Date(sandbox.metadata.createdAt) : new Date(),
-					timeout: parseTTLToMilliseconds(sandbox.spec?.runtime?.ttl),
+					timeout: sandboxTimeoutMs(sandbox.spec?.runtime, sandbox.metadata?.createdAt),
 					metadata: {
 						runtime,
 						...sandbox.metadata?.labels
 					}
 				};
+			},
+
+			// Plan-dependent TTL limits (see blaxelLifetime); `lifetimePlan` states the account's tier.
+			lifetime: blaxelLifetimeFor(config),
+			commandLimit: blaxelCommandLimit,
+			extendLifetime: async (sandbox: SandboxInstance, ms: number) => {
+				const name = sandboxName(sandbox);
+				await withBlaxelInstance(sandbox, async () => {
+					const data = await readSandbox(name);
+					const deadlines = blaxelDeadlines(name, data);
+					if (!deadlines) return; // never expires
+					const now = Date.now();
+					const runtime = data.spec?.runtime ?? {};
+					const next = { ...runtime };
+					// `expires` is an absolute date (types.gen.d.ts SandboxRuntime.expires): it moves ms later;
+					// one already passed counts from now.
+					if (deadlines.expires !== undefined) next.expires = new Date(Math.max(deadlines.expires, now) + ms).toISOString();
+					if (deadlines.ttlEnd !== undefined) {
+						// `ttl` is a max age counted from creation (types.gen.d.ts SandboxRuntime.ttl), so it
+						// grows by ms; one already passed counts from now. 5m minimum.
+						const totalMs = Math.max(deadlines.ttlEnd, now) + ms - deadlines.created!;
+						next.ttl = `${Math.max(BLAXEL_MIN_TTL_SECONDS, lifetimeSeconds(totalMs))}s`;
+					}
+					// The same read-and-write-back SandboxInstance.updateTtl does.
+					const { error: updateError } = await updateSandbox({
+						path: { sandboxName: name },
+						body: { ...data, spec: { ...data.spec, runtime: next } },
+					});
+					if (updateError !== undefined) throw new Error(`Failed to extend Blaxel sandbox ${name}: ${describeError(updateError)}`);
+				});
+			},
+			// The earlier of `expires` and creation + `ttl`, read fresh; extend moves both ms later.
+			getExpiresAt: async (sandbox: SandboxInstance) => {
+				const name = sandboxName(sandbox);
+				return withBlaxelInstance(sandbox, async () => {
+					const deadlines = blaxelDeadlines(name, await readSandbox(name));
+					if (!deadlines) return null;
+					return new Date(Math.min(deadlines.expires ?? Infinity, deadlines.ttlEnd ?? Infinity));
+				});
 			},
 
 			getUrl: async (sandbox: SandboxInstance, options: {
@@ -570,7 +591,7 @@ export const blaxel = defineProvider<SandboxInstance, BlaxelConfig, any, any>({
 				withBlaxelInstance(sandbox, async () => {
 					await sandbox.fs.ls('/');
 				}),
-			pauseCapabilities: { memory: true },
+			pauseCapabilities: blaxelPauseCapabilities,
 
 			// Provider-specific typed getInstance method
 			getInstance: (sandbox: SandboxInstance): SandboxInstance => {
@@ -693,7 +714,7 @@ export const blaxel = defineProvider<SandboxInstance, BlaxelConfig, any, any>({
 				}),
 		}
 	}
-});
+})(config);
 
 // Well under the 120 s that callers such as benchmark harnesses give a whole
 // pause step, so a missing standby surfaces as this error, not their timeout.
@@ -752,6 +773,43 @@ async function requestStandby(sandbox: SandboxInstance): Promise<void> {
 	} catch {
 		// Non-fatal: see above.
 	}
+}
+
+function sandboxName(sandbox: SandboxInstance): string {
+	const name = sandbox.metadata?.name;
+	if (!name) throw new Error('Cannot read the lifetime of a Blaxel sandbox that has no name');
+	return name;
+}
+
+async function readSandbox(name: string) {
+	const { data, error } = await getSandbox({ path: { sandboxName: name } });
+	if (error !== undefined || !data) throw new Error(`Failed to read Blaxel sandbox ${name}: ${describeError(error)}`);
+	return data;
+}
+
+/**
+ * A sandbox's deadlines: `expires` (absolute) and creation + `ttl` (a max age), each when set.
+ * Null when neither is set: it never expires.
+ */
+function blaxelDeadlines(
+	name: string,
+	data: { metadata?: { createdAt?: string }; spec?: { runtime?: { ttl?: string; expires?: string } } },
+): { expires?: number; ttlEnd?: number; created?: number } | null {
+	const runtime = data.spec?.runtime ?? {};
+	if (!runtime.ttl && !runtime.expires) return null;
+	const out: { expires?: number; ttlEnd?: number; created?: number } = {};
+	if (runtime.expires) {
+		out.expires = parseTime(runtime.expires);
+		if (out.expires === undefined) throw new Error(`Blaxel sandbox ${name} has an unreadable expires (${runtime.expires})`);
+	}
+	if (runtime.ttl) {
+		out.created = parseTime(data.metadata?.createdAt);
+		if (out.created === undefined) throw new Error(`Blaxel did not report when sandbox ${name} was created, so its ttl deadline is unknown`);
+		const ttlMs = parseTtlStrict(runtime.ttl);
+		if (ttlMs === undefined) throw new Error(`Blaxel sandbox ${name} has an unreadable ttl (${runtime.ttl}), so its deadline is unknown`);
+		out.ttlEnd = out.created + ttlMs;
+	}
+	return out;
 }
 
 function parseTime(value: string | undefined): number | undefined {
@@ -1010,12 +1068,39 @@ async function listAllSandboxes(): Promise<SandboxInstance[]> {
 }
 
 /**
+ * The lifetime getInfo reports: the ttl (a max age from creation), or the time
+ * from creation to the `expires` date, or 0 when the sandbox never expires.
+ */
+function sandboxTimeoutMs(runtime: { ttl?: string; expires?: string } | undefined, createdAt: string | undefined): number {
+	if (runtime?.ttl) return parseTTLToMilliseconds(runtime.ttl);
+	const expires = parseTime(runtime?.expires);
+	const created = parseTime(createdAt);
+	if (expires !== undefined && created !== undefined) return Math.max(0, expires - created);
+	return 0;
+}
+
+/**
+ * A ttl in ms, or undefined when it can't be read: a number of seconds, or
+ * duration parts like `90s`, `30m`, `1h30m`, `2d`. Deadlines use this, never a
+ * fallback, so an unreadable ttl can't become a wrong deadline.
+ */
+function parseTtlStrict(ttl: string | number | undefined): number | undefined {
+	if (typeof ttl === 'number') return Number.isFinite(ttl) && ttl > 0 ? ttl * 1000 : undefined;
+	const text = ttl?.trim();
+	if (!text || !/^(?:\d+[smhdw])*\d+[smhdw]?$/.test(text)) return undefined;
+	const unitMs: Record<string, number> = { s: 1000, m: 60_000, h: 3_600_000, d: 86_400_000, w: 604_800_000 };
+	let total = 0;
+	for (const [, value, unit] of text.matchAll(/(\d+)([smhdw]?)/g)) total += Number(value) * unitMs[unit || 's'];
+	return total > 0 ? total : undefined;
+}
+
+/**
  * Parse TTL value from Blaxel's format to milliseconds
  */
 function parseTTLToMilliseconds(ttl: string | number | undefined): number {
 	if (!ttl) return 300000;
 	if (typeof ttl === 'number') return ttl * 1000;
-	const match = ttl.match(/^(\d+)([smhd])?$/);
+	const match = ttl.match(/^(\d+)([smhdw])?$/);
 	if (!match) return 300000;
 	const value = parseInt(match[1], 10);
 	const unit = match[2] || 's';
@@ -1024,6 +1109,7 @@ function parseTTLToMilliseconds(ttl: string | number | undefined): number {
 		case 'm': return value * 60 * 1000;
 		case 'h': return value * 60 * 60 * 1000;
 		case 'd': return value * 24 * 60 * 60 * 1000;
+		case 'w': return value * 7 * 24 * 60 * 60 * 1000;
 		default: return 300000;
 	}
 }
@@ -1074,14 +1160,22 @@ async function runBlaxelCommand(
 			const { stdout, stderr, exitCode } = await executeWithStreaming(sandbox, command, options);
 			return { stdout, stderr, exitCode, durationMs: Date.now() - startTime };
 		} catch (error) {
-			return {
-				stdout: '',
-				stderr: error instanceof Error ? error.message : String(error),
-				exitCode: 127,
-				durationMs: Date.now() - startTime,
-			};
+			if (error instanceof CommandDeadlineError) {
+				return { stdout: '', stderr: error.message, exitCode: 124, durationMs: Date.now() - startTime };
+			}
+			throw Object.assign(new Error(`Blaxel runCommand failed: ${error instanceof Error ? error.message : String(error)}`), { cause: error });
 		}
 	});
+}
+
+/** The command outlived its deadline and was killed: a command outcome (exit 124), not an API failure. */
+class CommandDeadlineError extends Error {
+	override name = 'CommandDeadlineError';
+}
+
+/** @blaxel/core's wait() gave up after maxWait while the process was still running. */
+function isWaitDeadline(error: unknown): boolean {
+	return error instanceof Error && /did not finish in time/i.test(error.message);
 }
 
 /**
@@ -1096,7 +1190,7 @@ async function raceProcessDeadline<T>(
 ): Promise<T> {
 	let timer: ReturnType<typeof setTimeout> | undefined;
 	const deadline = new Promise<never>((_, reject) => {
-		timer = setTimeout(() => reject(new Error(`Command timed out after ${timeoutMs}ms`)), timeoutMs);
+		timer = setTimeout(() => reject(new CommandDeadlineError(`Command timed out after ${timeoutMs}ms`)), timeoutMs);
 	});
 	try {
 		return await Promise.race([execPromise, deadline]);
@@ -1217,6 +1311,7 @@ async function executeWithStreaming(
 			} catch {
 				// Process may have already exited
 			}
+			if (isWaitDeadline(error)) throw new CommandDeadlineError((error as Error).message);
 			throw error instanceof Error ? error : new Error(String(error));
 		} finally {
 			// The status poll and the log stream are separate requests — a
@@ -1278,7 +1373,6 @@ async function executeWithStreaming(
 	if (result.status === 'failed' && exitCode === 0) {
 		exitCode = 1;
 	}
-
 	return { stdout, stderr, exitCode };
 }
 

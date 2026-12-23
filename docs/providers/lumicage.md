@@ -82,12 +82,18 @@ interface LumiCageConfig {
   sizeTemplates?: Partial<Record<InstanceSizeClass, string>>;
   /** Sandbox timeout in milliseconds */
   timeout?: number;
+  /** 'base' or 'pro': declares that plan's maximum lifetime */
+  lifetimePlan?: 'base' | 'pro';
 }
 ```
 
 ## Standard sizes
 
 A LumiCage template fixes CPU and memory. `sizeClass` boots the template set for that size in `sizeTemplates`; a size without one is `unconfigured`, `sizeClass` with `templateId` or `snapshotId` is `unsupported`, and with native `cpuCount` or `memoryMB` a `conflict`. Build templates from a Dockerfile with the E2B SDK's `Template.build()` or the E2B CLI (`E2B_DOMAIN=lumicage.dev`). The CPU and memory allowed per sandbox depend on the account's plan.
+
+## Lifetime
+
+A sandbox lives 300,000 ms by default (`timeout`). `instance.extendLifetime(ms)` moves its current end time `ms` later. The declared maximum is Base's 1 hour; set `lifetimePlan: 'pro'` to declare Pro's 24 hours. A `timeout` is sent as given either way. `getExpiresAt()` returns the current deadline, read fresh (`null` when there is none).
 
 ## Limitations
 

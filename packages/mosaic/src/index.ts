@@ -1,23 +1,36 @@
 import { randomUUID } from 'node:crypto';
 import { performance } from 'node:perf_hooks';
 import { RequestQueue } from './request-queue.js';
-import { defineProvider, escapeShellArg, startShellProcess, InstanceSizeError } from '@computesdk/provider';
+import { defineProvider, escapeShellArg, isUnifiedVolumeMounts, lifetimeSeconds, resolveVolumeRef, startShellProcess } from '@computesdk/provider';
 import type {
   CommandResult,
   CreateInstanceOptions,
-  InstanceSizeClass,
-  InstanceSizeProfile,
-  InstanceSizeSupport,
   CreateSnapshotOptions,
   CreateTemplateOptions,
+  CreateVolumeOptions,
   FileEntry,
   ListSnapshotsOptions,
   ListTemplatesOptions,
+  ListVolumesOptions,
   RunCommandOptions,
   InstanceInfo,
+  Volume,
 } from '@computesdk/provider';
+import {
+  isOciImageRef,
+  isStockTemplate,
+  MOSAIC_SIZE_TEMPLATES,
+  mosaicMetadata,
+  mosaicSizes,
+  PROVIDER,
+  mosaicLifetime,
+  mosaicCommandLimit,
+  mosaicPauseCapabilities,
+} from './metadata';
+import type { MosaicConfig } from './metadata';
 
-const PROVIDER = 'mosaic' as const;
+export { MOSAIC_SIZE_TEMPLATES, mosaicMetadata };
+export type { MosaicConfig };
 const DEFAULT_TIMEOUT_MS = 120_000;
 const DEFAULT_MAX_CONCURRENT_REQUESTS = 32;
 const COMMAND_HTTP_TIMEOUT_BUFFER_MS = 5_000;
@@ -26,6 +39,12 @@ const COMMAND_HTTP_TIMEOUT_BUFFER_MS = 5_000;
 // cannot abort a long build. Short commands keep synchronous /exec for 1-RTT
 // latency.
 const DETACHED_COMMAND_THRESHOLD_MS = 60_000;
+/**
+ * How long a finished detached command may keep draining before it returns.
+ * Descendants it leaves running (e.g. `nohup … &`) keep `draining` true for
+ * their lifetime; the synchronous path returns when the command itself exits.
+ */
+const DETACHED_DRAIN_GRACE_MS = 2_000;
 const PROCESS_HTTP_TIMEOUT_MS = 30_000;
 const PROCESS_KILL_TIMEOUT_MS = 5_000;
 const PROCESS_POLL_INITIAL_MS = 200;
@@ -46,65 +65,7 @@ const FILE_WRITE_PIECE_BYTES = 6 * 1024 * 1024;
 const FILE_MAX_BYTES = 256 * 1024 * 1024;
 /** Exec bodies are capped at 64 KiB; a shell write above this stages through /tmp. */
 const INLINE_WRITE_MAX_BYTES = 32 * 1024;
-/** Mosaic's stock templates. Anything else is one of the caller's environments. */
-const STOCK_TEMPLATES = [
-  'base',
-  'node-20',
-  'node-22',
-  'node-26',
-  'node-22-agents',
-  'python-3.11',
-  'python-3.14',
-] as const;
 
-export interface MosaicConfig {
-  /** Public or private Mosaic REST endpoint. Falls back to MOSAIC_API_URL. */
-  baseUrl?: string;
-  /** Bearer token. Falls back to MOSAIC_API_TOKEN. */
-  apiKey?: string;
-  /** Default template. */
-  template?: string;
-  /** Default memory allocation in MiB. */
-  memoryMb?: number;
-  /** Default vCPU allocation. */
-  vcpu?: number;
-  /** HTTP request timeout. */
-  requestTimeoutMs?: number;
-  /**
-   * How many HTTP requests this client keeps in flight before it starts
-   * queueing. `fetch` opens a connection per in-flight request, so an
-   * unbounded client answers a burst of sandbox creates with a burst of TLS
-   * handshakes. Defaults to 32; Infinity restores the unbounded behaviour.
-   */
-  maxConcurrentRequests?: number;
-  /**
-   * Optional command priority in the process-shared request queue. `exec-first`
-   * lets queued commands pass queued create/read/cleanup calls. It keeps the
-   * same concurrency threshold and one-second grace. Defaults to `fifo`.
-   */
-  requestQueuePolicy?: 'fifo' | 'exec-first';
-  /** Give sandboxes egress. On by default; installs and fetches need it. */
-  networkEnabled?: boolean;
-  /** How long a preview URL from getUrl stays valid. */
-  previewExpiresInSeconds?: number;
-  /** Environment to boot per standard `sizeClass`; defaults to {@link MOSAIC_SIZE_TEMPLATES}. */
-  sizeTemplates?: Partial<Record<InstanceSizeClass, string>>;
-}
-
-/**
- * Standard sizes with no stock create shape, served by an environment built
- * at that shape (`POST /v1/environments` takes 1-16 vCPU, 512-32768 MiB).
- */
-export const MOSAIC_SIZE_TEMPLATES: Readonly<Partial<Record<InstanceSizeClass, string>>> = Object.freeze({
-  xs: 'csdk-node22-1cpu-1gb',
-});
-
-/** The stock template that also serves the 8 and 16 vCPU create shapes. */
-const LARGE_SHAPE_TEMPLATE = 'base';
-/** Self-serve create shapes (vCPU, MiB); 8 and 16 vCPU only on `base`. */
-const CREATE_SHAPES = [[1, 2048], [2, 4096], [4, 8192], [8, 16384], [16, 32768]] as const;
-/** Largest create or environment shape Mosaic lists. */
-const MAX_SHAPE = { vcpus: 16, memoryMiB: 32768 } as const;
 
 export interface MosaicSandbox {
   id: string;
@@ -114,6 +75,8 @@ export interface MosaicSandbox {
   state: string;
   createdAt: Date;
   config: MosaicConfig;
+  /** The `max_lifetime_seconds` deadline this sandbox was created with, in ms; 0 = none. */
+  lifetimeMs: number;
   /** Hibernate the sandbox (POST /v1/sandboxes/{id}/pause); its disk and memory stay. */
   pause(options?: { killProcesses?: boolean }): Promise<void>;
   /** Wake a hibernated or archived sandbox under the same id. */
@@ -225,6 +188,64 @@ interface MarFileEntry {
   modified_at_ns: number;
 }
 
+interface MarVolumeInfo {
+  name: string;
+  mount_path?: string;
+  created_at?: string;
+  objects?: number;
+  size_bytes?: number;
+}
+
+export interface MosaicVolume extends Volume {
+  id: string;
+  name: string;
+  mountPath: string;
+  createdAt?: string;
+  objects?: number;
+  sizeBytes?: number;
+}
+
+function asVolume(info: MarVolumeInfo): MosaicVolume {
+  return {
+    id: info.name,
+    name: info.name,
+    mountPath: info.mount_path ?? '/mnt/data',
+    ...(info.created_at ? { createdAt: info.created_at } : {}),
+    ...(info.objects !== undefined ? { objects: info.objects } : {}),
+    ...(info.size_bytes !== undefined ? { sizeBytes: info.size_bytes } : {}),
+    native: info,
+  };
+}
+
+function mapVolumes(
+  volumes: unknown,
+): Array<{ name: string; mount_path: string; read_only: boolean }> | undefined {
+  if (volumes === undefined) return undefined;
+  if (Array.isArray(volumes) && volumes.length === 0) return undefined;
+  if (isUnifiedVolumeMounts(volumes)) {
+    return volumes.map((mount) => {
+      const ref = resolveVolumeRef(mount.volume);
+      const name = ref.name ?? ref.id;
+      if (!name) {
+        throw new Error('A Mosaic volume mount needs the volume name or id.');
+      }
+      return {
+        name,
+        mount_path: mount.mountPath,
+        read_only: mount.readOnly === true,
+      };
+    });
+  }
+  return volumes as Array<{ name: string; mount_path: string; read_only: boolean }>;
+}
+
+function maxLifetimeSecondsFor(timeoutMs?: number): number | undefined {
+  if (typeof timeoutMs !== 'number' || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return undefined;
+  }
+  return lifetimeSeconds(timeoutMs);
+}
+
 class MosaicApiError extends Error {
   constructor(
     readonly status: number,
@@ -292,6 +313,174 @@ async function killProcessBestEffort(config: MosaicConfig, processPath: string):
     await request<void>(config, processPath, { method: 'DELETE' }, PROCESS_KILL_TIMEOUT_MS);
   } catch {
     // Best-effort cleanup after a command timeout.
+  }
+}
+
+interface DetachedLogState {
+  stdout: string;
+  stderr: string;
+  stdoutOffset: number;
+  stderrOffset: number;
+  finishedAt?: number;
+  finished: boolean;
+}
+
+/**
+ * Streams detached process logs over SSE (`/processes/{id}/stream`) to avoid
+ * polling backoff latency. Returns `finished: false` on unsupported endpoints
+ * or dropped streams so the caller can resume from the last offsets via `/logs`.
+ */
+async function streamDetachedLogs(
+  sandbox: MosaicSandbox,
+  processPath: string,
+  options: RunCommandOptions,
+  deadline: number,
+  timeoutMs: number,
+  state: Omit<DetachedLogState, 'finished'>,
+): Promise<DetachedLogState> {
+  const remainingMs = deadline - Date.now();
+  if (remainingMs <= 0) {
+    throw new CommandTimeoutError(timeoutMs);
+  }
+  const resolved = resolvedConfig(sandbox.config);
+  const controller = new AbortController();
+  const drainGraceSentinel = Symbol('drain-grace');
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const deadlineTimer = setTimeout(
+    () => controller.abort(new CommandTimeoutError(timeoutMs)),
+    remainingMs,
+  );
+  let { stdout, stderr, stdoutOffset, stderrOffset, finishedAt } = state;
+  let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+  let callbackError: unknown;
+  let hasCallbackError = false;
+
+  const armDrainTimer = () => {
+    if (drainTimer !== undefined || finishedAt === undefined) return;
+    const graceRemaining = DETACHED_DRAIN_GRACE_MS - (Date.now() - finishedAt);
+    if (graceRemaining <= 0) {
+      controller.abort(drainGraceSentinel);
+      return;
+    }
+    drainTimer = setTimeout(() => controller.abort(drainGraceSentinel), graceRemaining);
+  };
+
+  try {
+    const query = `stdout_offset=${stdoutOffset}&stderr_offset=${stderrOffset}`;
+    const response = await fetch(`${resolved.baseUrl}${processPath}/stream?${query}`, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: {
+        accept: 'text/event-stream',
+        ...(resolved.apiKey ? { authorization: `Bearer ${resolved.apiKey}` } : {}),
+      },
+    });
+    const contentType = response.headers.get('content-type') ?? '';
+    if (!response.ok || !contentType.toLowerCase().includes('text/event-stream') || !response.body) {
+      await response.body?.cancel().catch(() => {});
+      return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished: false };
+    }
+
+    reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (value) {
+        buffer += decoder.decode(value, { stream: !done }).replace(/\r\n/g, '\n');
+      } else if (done) {
+        buffer += decoder.decode().replace(/\r\n/g, '\n');
+      }
+
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary !== -1) {
+        const rawEvent = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        boundary = buffer.indexOf('\n\n');
+
+        let eventName = '';
+        const dataLines: string[] = [];
+        for (const line of rawEvent.split('\n')) {
+          if (line.startsWith(':')) continue;
+          if (line.startsWith('event:')) {
+            eventName = line.slice(6).trim();
+          } else if (line.startsWith('data:')) {
+            const raw = line.slice(5);
+            dataLines.push(raw.startsWith(' ') ? raw.slice(1) : raw);
+          }
+        }
+        if (eventName === 'error') {
+          return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished: false };
+        }
+        if ((eventName === '' || eventName === 'logs') && dataLines.length > 0) {
+          let logs: MarProcessLogs;
+          try {
+            logs = JSON.parse(dataLines.join('\n')) as MarProcessLogs;
+          } catch {
+            return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished: false };
+          }
+          stdoutOffset = logs.next_stdout_offset;
+          stderrOffset = logs.next_stderr_offset;
+          if (logs.stdout) {
+            stdout += logs.stdout;
+            try {
+              options.onStdout?.(logs.stdout);
+            } catch (err) {
+              callbackError = err;
+              hasCallbackError = true;
+              throw err;
+            }
+          }
+          if (logs.stderr) {
+            stderr += logs.stderr;
+            try {
+              options.onStderr?.(logs.stderr);
+            } catch (err) {
+              callbackError = err;
+              hasCallbackError = true;
+              throw err;
+            }
+          }
+
+          if (logs.state === 'finished') {
+            if (!logs.draining) {
+              return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished: true };
+            }
+            finishedAt ??= Date.now();
+            if (Date.now() - finishedAt >= DETACHED_DRAIN_GRACE_MS) {
+              return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished: true };
+            }
+            armDrainTimer();
+          }
+        }
+      }
+
+      if (done) {
+        const finished = finishedAt !== undefined && Date.now() - finishedAt >= DETACHED_DRAIN_GRACE_MS;
+        return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished };
+      }
+    }
+  } catch (error) {
+    if (hasCallbackError) {
+      throw callbackError;
+    }
+    if (controller.signal.aborted) {
+      if (controller.signal.reason === drainGraceSentinel) {
+        return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished: true };
+      }
+      if (controller.signal.reason instanceof CommandTimeoutError || Date.now() >= deadline) {
+        throw new CommandTimeoutError(timeoutMs);
+      }
+    }
+    if (error instanceof CommandTimeoutError) throw error;
+    return { stdout, stderr, stdoutOffset, stderrOffset, finishedAt, finished: false };
+  } finally {
+    if (reader) {
+      await reader.cancel().catch(() => {});
+    }
+    clearTimeout(deadlineTimer);
+    if (drainTimer !== undefined) clearTimeout(drainTimer);
   }
 }
 
@@ -372,8 +561,30 @@ async function execDetached(
   let stdoutOffset = 0;
   let stderrOffset = 0;
   let idlePolls = 0;
+  let finishedAt: number | undefined;
+  let streamFinished = false;
 
-  for (;;) {
+  try {
+    const streamed = await streamDetachedLogs(
+      sandbox,
+      processPath,
+      options,
+      deadline,
+      timeoutMs,
+      { stdout, stderr, stdoutOffset, stderrOffset, finishedAt },
+    );
+    stdout = streamed.stdout;
+    stderr = streamed.stderr;
+    stdoutOffset = streamed.stdoutOffset;
+    stderrOffset = streamed.stderrOffset;
+    finishedAt = streamed.finishedAt;
+    streamFinished = streamed.finished;
+  } catch (error) {
+    await killProcessBestEffort(sandbox.config, processPath);
+    throw error;
+  }
+
+  for (; !streamFinished;) {
     let logs: MarProcessLogs;
     try {
       logs = await withTransientRetries(
@@ -404,7 +615,11 @@ async function execDetached(
     stdoutOffset = logs.next_stdout_offset;
     stderrOffset = logs.next_stderr_offset;
 
-    if (logs.state === 'finished' && !logs.draining) break;
+    if (logs.state === 'finished') {
+      if (!logs.draining) break;
+      finishedAt ??= Date.now();
+      if (Date.now() - finishedAt >= DETACHED_DRAIN_GRACE_MS) break;
+    }
 
     const remaining = deadline - Date.now();
     if (remaining <= 0) {
@@ -421,15 +636,45 @@ async function execDetached(
   }
 
   // Once finished, drain any trailing output written between the guest's log
-  // read and its exit-file check, then read the final exit code. Each attempt
-  // stays bounded by PROCESS_HTTP_TIMEOUT_MS and PROCESS_MAX_TRANSIENT_RETRIES
-  // without misreporting an already-finished command as timed out.
-  for (let drainPass = 0; drainPass < 10; drainPass += 1) {
-    const trailing = await withTransientRetries(
+  // read and its exit-file check, and read the final exit code concurrently.
+  // Each attempt stays bounded by PROCESS_HTTP_TIMEOUT_MS and
+  // PROCESS_MAX_TRANSIENT_RETRIES without misreporting an already-finished
+  // command as timed out.
+  const drainTrailingLogs = async () => {
+    for (let drainPass = 0; drainPass < 10; drainPass += 1) {
+      const trailing = await withTransientRetries(
+        (attemptTimeoutMs) =>
+          request<MarProcessLogs>(
+            sandbox.config,
+            `${processPath}/logs?stdout_offset=${stdoutOffset}&stderr_offset=${stderrOffset}`,
+            { method: 'GET' },
+            attemptTimeoutMs,
+            'exec',
+          ),
+        Number.POSITIVE_INFINITY,
+        timeoutMs,
+      );
+      if (trailing.stdout) {
+        stdout += trailing.stdout;
+        options.onStdout?.(trailing.stdout);
+      }
+      if (trailing.stderr) {
+        stderr += trailing.stderr;
+        options.onStderr?.(trailing.stderr);
+      }
+      const advanced = trailing.next_stdout_offset > stdoutOffset || trailing.next_stderr_offset > stderrOffset;
+      stdoutOffset = trailing.next_stdout_offset;
+      stderrOffset = trailing.next_stderr_offset;
+      if (!trailing.stdout && !trailing.stderr && !advanced) break;
+    }
+  };
+
+  const fetchFinalInfo = () =>
+    withTransientRetries(
       (attemptTimeoutMs) =>
-        request<MarProcessLogs>(
+        request<MarProcessInfo>(
           sandbox.config,
-          `${processPath}/logs?stdout_offset=${stdoutOffset}&stderr_offset=${stderrOffset}`,
+          processPath,
           { method: 'GET' },
           attemptTimeoutMs,
           'exec',
@@ -437,32 +682,8 @@ async function execDetached(
       Number.POSITIVE_INFINITY,
       timeoutMs,
     );
-    if (trailing.stdout) {
-      stdout += trailing.stdout;
-      options.onStdout?.(trailing.stdout);
-    }
-    if (trailing.stderr) {
-      stderr += trailing.stderr;
-      options.onStderr?.(trailing.stderr);
-    }
-    const advanced = trailing.next_stdout_offset > stdoutOffset || trailing.next_stderr_offset > stderrOffset;
-    stdoutOffset = trailing.next_stdout_offset;
-    stderrOffset = trailing.next_stderr_offset;
-    if (!trailing.stdout && !trailing.stderr && !advanced) break;
-  }
 
-  const info = await withTransientRetries(
-    (attemptTimeoutMs) =>
-      request<MarProcessInfo>(
-        sandbox.config,
-        processPath,
-        { method: 'GET' },
-        attemptTimeoutMs,
-        'exec',
-      ),
-    Number.POSITIVE_INFINITY,
-    timeoutMs,
-  );
+  const [, info] = await Promise.all([drainTrailingLogs(), fetchFinalInfo()]);
   if (info.termination?.timed_out) {
     throw new CommandTimeoutError(timeoutMs);
   }
@@ -558,20 +779,12 @@ async function request<T>(
   }
 }
 
-function isStockTemplate(value: string): boolean {
-  return (STOCK_TEMPLATES as readonly string[]).includes(value);
-}
-
 function memoryFor(config: Required<MosaicConfig>, options?: CreateInstanceOptions): number {
   return options?.memoryMb ?? options?.memoryMiB ?? options?.memMiB ?? options?.memory ?? config.memoryMb;
 }
 
 function vcpuFor(config: Required<MosaicConfig>, options?: CreateInstanceOptions): number {
   return options?.vcpus ?? options?.cpus ?? options?.cpu ?? config.vcpu;
-}
-
-function isOciImageRef(value: string): boolean {
-  return value.includes(':') || value.includes('/') || value.includes('@');
 }
 
 /**
@@ -629,6 +842,7 @@ function fromInfo(config: MosaicConfig, info: MarVmInfo): MosaicSandbox {
     state: info.state,
     createdAt: new Date(),
     config,
+    lifetimeMs: 0,
   });
 }
 
@@ -872,69 +1086,9 @@ async function withStagingDirectory<T>(
   }
 }
 
-function sizeTemplateOf(config: MosaicConfig, sizeClass: InstanceSizeClass): string | undefined {
-  const name = config.sizeTemplates?.[sizeClass] ?? MOSAIC_SIZE_TEMPLATES[sizeClass];
-  return typeof name === 'string' && name.trim() !== '' ? name : undefined;
-}
-
-/**
- * Stock templates serve 1/2048, 2/4096 and 4/8192; `base` also serves 8/16384
- * and 16/32768. A snapshot or environment restores at its captured shape.
- */
-function resolveSize(config: MosaicConfig, profile: InstanceSizeProfile, options?: CreateInstanceOptions): InstanceSizeSupport {
-  for (const field of ['vcpu', 'memory_mb', 'memoryMB']) {
-    if ((options as Record<string, unknown> | undefined)?.[field] !== undefined) {
-      throw new InstanceSizeError('conflict', `cannot combine sizeClass with native Mosaic ${field}`);
-    }
-  }
-  if (profile.vcpus > MAX_SHAPE.vcpus || profile.memoryMiB > MAX_SHAPE.memoryMiB) {
-    return { status: 'unsupported', reason: `Mosaic's largest shape is ${MAX_SHAPE.vcpus} vCPU / ${MAX_SHAPE.memoryMiB} MiB, below ${profile.vcpus} vCPU / ${profile.memoryMiB} MiB.` };
-  }
-  const image = typeof options?.image === 'string' && options.image.trim().length > 0
-    ? options.image.trim()
-    : undefined;
-  const ociImage = image && isOciImageRef(image) ? image : undefined;
-  const restore = options?.snapshotId || (image && !ociImage ? image : undefined) ||
-    (options?.templateId && !isStockTemplate(options.templateId) ? options.templateId : undefined);
-  if (restore) {
-    return { status: 'unsupported', reason: 'A Mosaic snapshot or environment restores at the shape it was captured at and cannot be resized; drop snapshotId/image/templateId to boot a standard size.' };
-  }
-  const shape = { vcpus: profile.vcpus, memoryMb: profile.memoryMiB };
-  const sizeTemplate = sizeTemplateOf(config, profile.sizeClass);
-  if (sizeTemplate) {
-    if (options?.templateId || ociImage) {
-      return { status: 'unsupported', reason: `Mosaic stock templates have no ${profile.vcpus} vCPU / ${profile.memoryMiB} MiB shape; drop templateId/image to boot the '${sizeTemplate}' size environment.` };
-    }
-    return { status: 'supported', nativeOptions: { templateId: sizeTemplate, ...shape } };
-  }
-  if (!CREATE_SHAPES.some(([vcpus, memoryMiB]) => vcpus === profile.vcpus && memoryMiB === profile.memoryMiB)) {
-    return { status: 'unsupported', reason: `Mosaic has no ${profile.vcpus} vCPU / ${profile.memoryMiB} MiB create shape (its smallest is 1 vCPU / 2048 MiB); set sizeTemplates.${profile.sizeClass} to an environment built at that shape.` };
-  }
-  if (ociImage) {
-    return { status: 'supported', nativeOptions: shape };
-  }
-  const largeShape = profile.vcpus > 4;
-  const runtimeTemplate = options?.runtime === 'python' || options?.runtime === 'node';
-  if (options?.templateId) {
-    if (largeShape && options.templateId !== LARGE_SHAPE_TEMPLATE) {
-      return { status: 'unsupported', reason: `Mosaic template '${options.templateId}' serves only 1, 2 and 4 vCPU; use templateId '${LARGE_SHAPE_TEMPLATE}' for ${profile.vcpus} vCPU.` };
-    }
-    return { status: 'supported', nativeOptions: shape };
-  }
-  if (!runtimeTemplate && config.template !== undefined && config.template !== '' && !isStockTemplate(config.template)) {
-    return { status: 'unsupported', reason: `The configured Mosaic environment '${config.template}' restores at the shape it was captured at; pass a stock templateId to boot a standard size.` };
-  }
-  if (!largeShape) return { status: 'supported', nativeOptions: shape };
-  // `base` carries Node 22 and Python 3.11, so it also satisfies a runtime request.
-  if (runtimeTemplate || !config.template || config.template === LARGE_SHAPE_TEMPLATE) {
-    return { status: 'supported', nativeOptions: { templateId: LARGE_SHAPE_TEMPLATE, ...shape } };
-  }
-  return { status: 'unsupported', reason: `The configured Mosaic template '${config.template}' serves only 1, 2 and 4 vCPU; configure template '${LARGE_SHAPE_TEMPLATE}' or pass templateId '${LARGE_SHAPE_TEMPLATE}' for ${profile.vcpus} vCPU.` };
-}
-
-export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot, MosaicSnapshot>({
+export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot, MosaicSnapshot, MosaicVolume>({
   name: PROVIDER,
-  sizes: resolveSize,
+  sizes: mosaicSizes,
   methods: {
     instances: {
       create: async (config, options) => {
@@ -942,6 +1096,11 @@ export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot
         const boot = bootFrom(resolved, options);
         const memoryMb = memoryFor(resolved, options);
         const vcpu = vcpuFor(resolved, options);
+        const volumes = mapVolumes(options?.volumes);
+        const maxLifetimeSeconds = maxLifetimeSecondsFor(options?.timeout);
+        const defaultCreateHttpTimeoutMs = boot.image ? 210_000 : DEFAULT_TIMEOUT_MS;
+        // The sandbox lifetime is not an HTTP deadline; the create wait has its own.
+        const createHttpTimeoutMs = config.requestTimeoutMs ?? defaultCreateHttpTimeoutMs;
         const created = await request<MarCreateResponse>(
           config,
           '/v1/sandboxes',
@@ -956,10 +1115,12 @@ export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot
               enable_ssh: false,
               network_enabled: resolved.networkEnabled,
               ...(options?.metadata ? { metadata: options.metadata } : {}),
+              ...(volumes ? { volumes } : {}),
+              ...(maxLifetimeSeconds !== undefined ? { max_lifetime_seconds: maxLifetimeSeconds } : {}),
             }),
             signal: options?.signal,
           },
-          options?.timeout ?? (boot.image && config.requestTimeoutMs === undefined ? 210_000 : undefined),
+          createHttpTimeoutMs,
         );
         const sandbox = sandboxHandle({
           id: created.id,
@@ -969,6 +1130,7 @@ export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot
           state: created.state,
           createdAt: new Date(),
           config,
+          lifetimeMs: maxLifetimeSeconds !== undefined ? maxLifetimeSeconds * 1000 : 0,
         });
         return { instance: sandbox, instanceId: sandbox.id };
       },
@@ -1036,7 +1198,8 @@ export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot
           provider: PROVIDER,
           status: info.state === 'running' ? 'running' : info.state === 'paused' ? 'stopped' : 'error',
           createdAt: sandbox.createdAt,
-          timeout: resolvedConfig(sandbox.config).requestTimeoutMs,
+          // The configured lifetime (max_lifetime_seconds), 0 when none.
+          timeout: sandbox.lifetimeMs,
           metadata: {
             template: info.template,
             memoryMb: info.memory_mb,
@@ -1219,7 +1382,9 @@ export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot
       resume: async (sandbox) => {
         await sandbox.resume();
       },
-      pauseCapabilities: { memory: true },
+      pauseCapabilities: mosaicPauseCapabilities,
+      lifetime: mosaicLifetime,
+      commandLimit: mosaicCommandLimit,
     },
 
     snapshot: {
@@ -1304,6 +1469,51 @@ export const mosaic = defineProvider<MosaicSandbox, MosaicConfig, MosaicSnapshot
 
       delete: async (config, templateId) => {
         await request<void>(config, `/v1/snapshots/${encodeURIComponent(templateId)}`, { method: 'DELETE' });
+      },
+    },
+
+    volume: {
+      create: async (config, options: CreateVolumeOptions) => {
+        const info = await request<MarVolumeInfo>(config, '/v1/volumes', {
+          method: 'POST',
+          body: JSON.stringify({ name: options.name }),
+        });
+        return asVolume(info);
+      },
+
+      get: async (config, volumeIdOrName) => {
+        try {
+          const info = await request<MarVolumeInfo>(
+            config,
+            `/v1/volumes/${encodeURIComponent(volumeIdOrName)}`,
+            { method: 'GET' },
+          );
+          return asVolume(info);
+        } catch (error) {
+          if (error instanceof MosaicApiError && error.status === 404) return null;
+          throw error;
+        }
+      },
+
+      list: async (config, options?: ListVolumesOptions) => {
+        const result = await request<{ volumes?: MarVolumeInfo[] }>(config, '/v1/volumes', {
+          method: 'GET',
+        });
+        const volumes = (result.volumes ?? []).map(asVolume);
+        return options?.limit !== undefined ? volumes.slice(0, options.limit) : volumes;
+      },
+
+      delete: async (config, volumeIdOrName) => {
+        try {
+          await request<void>(
+            config,
+            `/v1/volumes/${encodeURIComponent(volumeIdOrName)}`,
+            { method: 'DELETE' },
+          );
+        } catch (error) {
+          if (error instanceof MosaicApiError && error.status === 404) return;
+          throw error;
+        }
       },
     },
   },

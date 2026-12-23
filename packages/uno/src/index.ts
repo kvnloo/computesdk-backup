@@ -10,10 +10,10 @@
  * @see https://uno.place/docs/api
  */
 
-import { defineProvider, escapeShellArg, InstanceSizeError } from '@computesdk/provider'
+import { unoCommandLimit, unoLifetime } from './metadata'
+import { defineProvider, escapeShellArg, isUnifiedVolumeMounts, resolveVolumeRef } from '@computesdk/provider'
 import type {
   CommandResult,
-  InstanceSizeClass,
   CreateInstanceOptions,
   CreateSnapshotOptions,
   FileEntry,
@@ -21,6 +21,11 @@ import type {
   ListSnapshotsOptions,
   RunCommandOptions,
 } from '@computesdk/provider'
+import { pickDiskGb, unoRegions, unoSizes, unoPauseCapabilities } from './metadata.js'
+import type { UnoConfig } from './metadata.js'
+
+export { unoMetadata } from './metadata.js'
+export type { UnoConfig } from './metadata.js'
 
 import {
   MAX_WAIT_READY_S,
@@ -31,28 +36,13 @@ import {
   isTransient,
   type UnoBox,
   type UnoClientOptions,
+  type UnoVolume,
 } from './client.js'
 
 export { UnoClient, UnoError, DEFAULT_BASE_URL } from './client.js'
-export type { UnoBox, UnoRun, UnoClientOptions, UnoCreateBoxRequest } from './client.js'
+export type { UnoBox, UnoRun, UnoClientOptions, UnoCreateBoxRequest, UnoVolume } from './client.js'
 
-export interface UnoConfig extends UnoClientOptions {
-  /**
-   * Region for new machines: `'us'` (High-end) or `'nl'`. Falls back to
-   * `UNO_REGION`; omitted means the account's default region.
-   */
-  region?: string
-  /** OS template slug (see `GET /api/v1/box-templates`). Default `'ubuntu-24.04'`. */
-  template?: string
-  /** Default vCPUs when `create` does not say. Default 2. */
-  vcpu?: number
-  /** Default memory in MiB when `create` does not say. Default 2048. */
-  ramMb?: number
-  /** Default disk in GB when `create` does not say. Default 10. */
-  diskGb?: number
-  /** How long `create` waits for the machine to boot, in ms. Default 120 000. */
-  readyTimeoutMs?: number
-}
+
 
 export interface UnoSandbox {
   id: string
@@ -63,6 +53,23 @@ export interface UnoSandbox {
 }
 
 const DEFAULT_TEMPLATE = 'ubuntu-24.04'
+
+/**
+ * `create({ image })` with a Docker image reference (`ubuntu:24.04`,
+ * `user/app:1`, `ghcr.io/owner/app@sha256:…`) boots the machine from that
+ * image; a bare word (`ubuntu-24.04`) stays an Uno template slug, as before.
+ * Template slugs never contain `:`, `/` or `@`.
+ */
+export function isDockerImageRef(s: string | undefined): s is string {
+  return typeof s === 'string' && /[:/@]/.test(s)
+}
+
+/** Which of `template` / `image` the create body carries. */
+export function imageOrTemplate(options: { templateId?: string, image?: string } | undefined, configTemplate?: string): { template?: string, image?: string } {
+  if (options?.templateId) return { template: options.templateId }
+  if (isDockerImageRef(options?.image)) return { image: options.image }
+  return { template: options?.image ?? configTemplate ?? DEFAULT_TEMPLATE }
+}
 const DEFAULT_COMMAND_TIMEOUT_MS = 300_000
 /** The API accepts up to 64 KiB of command text. */
 const MAX_COMMAND_BYTES = 64 * 1024
@@ -84,10 +91,7 @@ function pickVcpu(options: CreateInstanceOptions | undefined, fallback: number):
   return Math.max(1, Math.ceil(options?.vcpus ?? options?.cpus ?? options?.cpu ?? fallback))
 }
 
-function pickDiskGb(options: CreateInstanceOptions | undefined, fallback: number): number {
-  const mib = options?.diskMiB ?? options?.diskMb
-  return Math.max(4, mib ? Math.ceil(mib / 1024) : fallback)
-}
+
 
 /** Machine names: letters, digits, space and `. _ -`, up to 63 characters. */
 function safeName(name: string | undefined): string | undefined {
@@ -155,47 +159,14 @@ function parseSize(stdout: string, what: string): number {
   return size
 }
 
-/**
- * Disk for the standard sizes the ComputeSDK platform also sells on Uno (its
- * `providerSizePresets`), in MiB. Other sizes keep the configured disk.
- */
-const STANDARD_DISK_MIB: Partial<Record<InstanceSizeClass, number>> = { sm: 10240, md: 20480, lg: 40960, xl: 81920 }
-
-/** Create options that set CPU, memory or disk directly, besides the ones the core already refuses. */
-const NATIVE_SHAPE_FIELDS = ['vcpu', 'ram_mb', 'ramMb', 'disk_gb', 'diskGb'] as const
-const DISK_FIELDS = ['diskMiB', 'diskMb'] as const
-
 export const uno = defineProvider<UnoSandbox, ConfigWithClient>({
   name: 'uno',
-  regions: {
-    support: (_config, options) => options?.snapshotId
-      ? { placement: 'unknown', regions: {}, reason: 'An Uno clone from a snapshot does not accept a region.' }
-      : { placement: 'selectable', regions: { us: ['us'], 'eu-west': ['nl'] } },
-    nativeOptions: region => ({ region }),
-  },
-  // POST /api/v1/boxes takes vcpu / ram_mb / disk_gb as plain integers, so every
-  // standard size is its exact profile. Plan quotas (one machine: Small 1 vCPU /
-  // 1 GiB … Max 32 vCPU / 48 GiB; Enterprise: any) are the account's, not the API's.
-  sizes: (config, profile, options) => {
-    const native = NATIVE_SHAPE_FIELDS.find(key => options?.[key] !== undefined)
-    if (native) throw new InstanceSizeError('conflict', `cannot combine sizeClass with ${native}`)
-    const diskMiB = STANDARD_DISK_MIB[profile.sizeClass]
-    const disk = diskMiB === undefined ? undefined : DISK_FIELDS.find(key => options?.[key] !== undefined)
-    if (disk) throw new InstanceSizeError('conflict', `cannot combine sizeClass ${profile.sizeClass} (disk ${diskMiB} MiB) with ${disk}`)
-    if (options?.snapshotId !== undefined) {
-      return {
-        status: 'unsupported',
-        reason: 'An Uno machine made from a snapshot keeps the source machine\'s vCPU, memory and disk (the clone call takes no shape); drop snapshotId to create a standard size.',
-      }
-    }
-    const shape = { vcpus: profile.vcpus, memoryMiB: profile.memoryMiB }
-    if (diskMiB === undefined) {
-      return { status: 'supported', nativeOptions: shape, resolved: { ...shape, diskMiB: pickDiskGb(options, config.diskGb ?? 10) * 1024 } }
-    }
-    return { status: 'supported', nativeOptions: { ...shape, diskMiB }, resolved: { ...shape, diskMiB } }
-  },
+  regions: unoRegions,
+  sizes: unoSizes,
   methods: {
     instances: {
+      lifetime: unoLifetime,
+      commandLimit: unoCommandLimit,
       create: async (config: ConfigWithClient, options?: CreateInstanceOptions) => {
         if (options?.snapshotId) return createFromSnapshot(config, options.snapshotId, options)
         const client = getClient(config)
@@ -211,13 +182,16 @@ export const uno = defineProvider<UnoSandbox, ConfigWithClient>({
         try {
           box = await client.createBox(
             {
-              template: options?.templateId ?? options?.image ?? config.template ?? DEFAULT_TEMPLATE,
+              ...imageOrTemplate(options, config.template),
               vcpu: pickVcpu(options, config.vcpu ?? 2),
               ram_mb: pickRamMb(options, config.ramMb ?? 2048),
               disk_gb: pickDiskGb(options, config.diskGb ?? 10),
               name,
               region: (options?.region as string | undefined) ?? config.region ?? process.env.UNO_REGION,
               comment: marker,
+              ...(isUnifiedVolumeMounts(options?.volumes)
+                ? { volumes: options.volumes.map(m => ({ volume: volumeKey(m.volume), mount_path: m.mountPath })) }
+                : {}),
             },
             options?.signal,
             // The server holds create until the machine is ready, so a new
@@ -342,7 +316,7 @@ export const uno = defineProvider<UnoSandbox, ConfigWithClient>({
       resume: async (sandbox: UnoSandbox): Promise<void> => {
         await sandbox.client.wakeBox(sandbox.id)
       },
-      pauseCapabilities: { memory: true },
+      pauseCapabilities: unoPauseCapabilities,
 
       filesystem: {
         readFile: async (sandbox: UnoSandbox, path: string, run: FsRunCommand): Promise<string> => {
@@ -470,8 +444,67 @@ export const uno = defineProvider<UnoSandbox, ConfigWithClient>({
         knownSnapshots(client).delete(String(id))
       },
     },
+
+    // Volumes: an ext4 disk on the server, attached to one machine at a time
+    // as a second disk and mounted at `mountPath`. It outlives the machine; a
+    // machine with volumes is created where its volumes are.
+    volume: {
+      create: async (config: ConfigWithClient, options) => {
+        const sizeGb = options.sizeBytes ? Math.max(1, Math.ceil(options.sizeBytes / 2 ** 30)) : (config.volumeGb ?? 4)
+        const client = getClient(config)
+        const region = config.region ?? process.env.UNO_REGION ?? undefined
+        let v: UnoVolume
+        try {
+          v = await client.createVolume({ name: options.name, size_gb: sizeGb, region })
+        } catch (err) {
+          // Machines asked for a region the plan lacks (or one with no free
+          // capacity) fall back to the plan's region; a volume does the same,
+          // and the machine that mounts it is placed next to it.
+          if (!region || !(err instanceof UnoError && (err.code === 'REGION_UNAVAILABLE' || err.code === 'REGION_FULL'))) throw err
+          v = await client.createVolume({ name: options.name, size_gb: sizeGb })
+        }
+        return toVolume(v)
+      },
+      get: async (config: ConfigWithClient, idOrName: string) => {
+        const v = await findVolume(getClient(config), idOrName)
+        return v ? toVolume(v) : null
+      },
+      list: async (config: ConfigWithClient, options) => {
+        const all = (await getClient(config).listVolumes()).map(toVolume)
+        return options?.limit ? all.slice(0, options.limit) : all
+      },
+      delete: async (config: ConfigWithClient, idOrName: string) => {
+        const client = getClient(config)
+        const v = await findVolume(client, idOrName)
+        if (!v) return
+        // The API itself waits for a machine destroyed a moment ago to let go;
+        // VOLUME_IN_USE here means a live machine holds the volume.
+        await client.deleteVolume(v.id)
+      },
+    },
   },
 })
+
+/** What the API takes for a volume: its id when known, else its name. */
+function volumeKey(volume: Parameters<typeof resolveVolumeRef>[0]): string {
+  const ref = resolveVolumeRef(volume)
+  const key = ref.id ?? ref.name
+  if (!key) throw new Error('Uno volume: id or name is required')
+  return String(key)
+}
+
+function toVolume(v: UnoVolume) {
+  return { id: String(v.id), name: v.name, native: v }
+}
+
+/** Volume by id (digits) or by name. */
+async function findVolume(client: UnoClient, idOrName: string): Promise<UnoVolume | null> {
+  if (/^\d+$/.test(idOrName)) {
+    const v = await client.getVolume(idOrName)
+    if (v) return v
+  }
+  return (await client.listVolumes()).find(v => v.name === idOrName) ?? null
+}
 
 /** Name prefix of the sleeping machines that hold snapshots. */
 const SNAPSHOT_PREFIX = 'computesdk-snapshot-'
@@ -569,7 +602,13 @@ async function createFromSnapshot(config: ConfigWithClient, snapshotId: string, 
     // A live machine's disk is copied as it is now: flush first, as snapshot.create does.
     // A sleeping one has its last writes in saved memory, so it is woken for the flush and put back.
     if (!isSnapshotBox(src) && (src.status === 'running' || src.status === 'sleeping')) {
-      await flushDisk(client, source)
+      try {
+        await flushDisk(client, source)
+      } catch (err) {
+        // Put a woken machine back to sleep even when the flush failed: left awake, it runs and is billed.
+        if (src.status === 'sleeping') await client.sleepBox(source).catch(() => {})
+        throw err
+      }
       if (src.status === 'sleeping') await client.sleepBox(source)
     }
   }
@@ -652,7 +691,10 @@ async function writeFileNative(run: FsRunCommand, sandbox: UnoSandbox, path: str
   if (!first) return false
   try {
     for (let off = NATIVE_PART_BYTES; off < data.length; off += NATIVE_PART_BYTES) {
-      await client.writeFileNative(id, tmp, data.subarray(off, off + NATIVE_PART_BYTES), { append: true })
+      // `false` means the file API went away mid-file: the part was not written, so never rename a short file into place.
+      if (!(await client.writeFileNative(id, tmp, data.subarray(off, off + NATIVE_PART_BYTES), { append: true }))) {
+        throw new UnoError(`Uno file API stopped answering while writing ${path}; nothing was replaced`, 503, 'FILES_UNAVAILABLE')
+      }
     }
     await runOrThrow(run, sandbox, `mv -f "${escapeShellArg(tmp)}" "${escapeShellArg(path)}"`, what)
   } catch (err) {

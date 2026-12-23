@@ -50,6 +50,8 @@ interface InstaboxConfig {
   apiKey?: string;
   /** API base URL - if not provided, will use INSTABOX_API_URL, then https://api.instabox.sh */
   apiUrl?: string;
+  /** 'free': declares the Free plan's 2-hour max run as the maximum lifetime */
+  lifetimePlan?: 'free';
 }
 ```
 
@@ -85,6 +87,10 @@ The machine keeps running. The snapshot is ready later; use `snapshot.waitUntilR
 
 `template.list()` lists InstaBox's templates. Accounts can't build or delete them, so `template.create()` and
 `template.delete()` throw; use snapshots instead.
+
+## Lifetime
+
+No limit: a sandbox has no lifetime timeout (since SDK 0.6.0). An idle one pauses; it is deleted only by `destroy()`.
 
 ## Sizes
 

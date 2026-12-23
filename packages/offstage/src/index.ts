@@ -21,7 +21,7 @@ import { defineProvider, escapeShellArg } from '@computesdk/provider';
 import type { CommandResult, CreateInstanceOptions, FileEntry, InstanceInfo, RunCommandOptions } from '@computesdk/provider';
 
 import { DeferredCreate, placeholderId } from './lazy-create';
-import { LazyHandles } from './lazy-handles';
+import { LazyHandles, SANDBOX_LIFETIME_MS } from './lazy-handles';
 import { preconnect, send } from './transport';
 
 import type { HttpAnswer } from './transport';
@@ -95,6 +95,12 @@ const RATE_LIMIT_WAIT_MS = 120_000;
 const RETRY_AFTER_CODES = new Set(['rate-limit', 'uploads-busy']);
 /** Methods the server treats a second copy of as the same request. A POST is one only when the caller says so. */
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'PUT', 'DELETE']);
+/**
+ * One foreground command: Offstage's command `timeoutMs` is "10 min by default, 30 min at most"
+ * (https://api.offstage.cloud/llms.txt, "Run a command"). runForeground() long-polls the result
+ * (`?wait=50`), so no HTTP timeout is reached first.
+ */
+const OFFSTAGE_COMMAND_LIMIT = { maxMs: 1_800_000, defaultMs: 600_000 } as const;
 /** Exit code reported for a command Offstage killed at its timeout (the API reports `exitCode: null`). */
 const TIMEOUT_EXIT_CODE = 124;
 
@@ -357,6 +363,10 @@ export const offstage = defineProvider<OffstageSandbox, OffstageConfig>({
   sizes: () => ({ status: 'unsupported', reason: FIXED_SHAPE_REASON }),
   methods: {
     instances: {
+      // `timeoutMs` is "How long it may live ... 24 h at most" (https://api.offstage.cloud/llms.txt,
+      // "Create a sandbox"); the API has no call to lengthen a sandbox's life. `timeout` is sent as is.
+      lifetime: { maxMs: SANDBOX_LIFETIME_MS },
+      commandLimit: OFFSTAGE_COMMAND_LIMIT,
       // One request. The sandbox comes back `pending`; its first op waits for the slot.
       // With lazyCreate, none: the first op creates it.
       create: async (config: OffstageConfig, options?: CreateInstanceOptions) => {

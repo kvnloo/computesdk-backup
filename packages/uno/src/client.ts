@@ -30,6 +30,18 @@ const BUSY_RETRY_MS = 150
 const BUSY_WAIT_MS = 60_000
 /** Upper bound for one file transfer through the native file API. */
 const FILE_TIMEOUT_MAX_MS = 15 * 60_000
+/** How long a file read waits for the server to start answering (it may wake the machine first). */
+const FILE_HEAD_TIMEOUT_MS = 120_000
+
+/** ~1 s per MiB on top of a minute, capped: a slow link must not abort a large file half-way, a small one must not hang for 15 min. */
+function fileTransferTimeoutMs(bytes: number): number {
+  if (!Number.isFinite(bytes) || bytes < 0) return FILE_TIMEOUT_MAX_MS
+  return Math.min(FILE_TIMEOUT_MAX_MS, 60_000 + Math.ceil(bytes / (1024 * 1024)) * 1_000)
+}
+
+function fileTimeout(what: string): Error {
+  return new DOMException(`Uno file read timed out (${what})`, 'TimeoutError')
+}
 /** Default for {@link UnoClientOptions.pauseInMemoryS}. */
 const DEFAULT_PAUSE_IN_MEMORY_S = 300
 /** How long one readiness poll asks the API to hold the answer (`GET /boxes/{id}?wait_ready_s`). */
@@ -60,7 +72,10 @@ export interface UnoBox {
 }
 
 export interface UnoCreateBoxRequest {
-  template: string
+  /** OS template slug; optional when `image` is given. */
+  template?: string
+  /** A public Docker image (Docker Hub or GHCR, linux/amd64), e.g. `ubuntu:24.04`: the machine boots from it. */
+  image?: string
   vcpu: number
   ram_mb: number
   disk_gb: number
@@ -68,6 +83,21 @@ export interface UnoCreateBoxRequest {
   region?: string
   ssh_key?: string
   comment?: string
+  /** Volumes to attach: the machine is created where the volumes are. */
+  volumes?: { volume: string; mount_path: string }[]
+}
+
+/** A volume as returned by `GET /api/v1/volumes/{id}`. */
+export interface UnoVolume {
+  id: number
+  name: string
+  size_gb: number
+  region: string
+  status: 'creating' | 'ready' | 'error' | 'deleting'
+  /** The machine it is attached to, if any. */
+  box_id: number | null
+  mount_path: string | null
+  created_at: string
 }
 
 /** A run as returned by `POST /boxes/{id}/run` (200) or `GET /boxes/{id}/runs/{rid}`. */
@@ -86,21 +116,8 @@ export interface UnoRun {
   retry_safe?: boolean
 }
 
-export interface UnoClientOptions {
-  /** Account API key or a token with `boxes:read`, `boxes:write` and `infra:purchase`. Falls back to `UNO_API_KEY`. */
-  apiKey?: string
-  /** API base URL. Falls back to `UNO_API_URL`, then {@link DEFAULT_BASE_URL}. */
-  baseUrl?: string
-  /** Per-request timeout for plain API calls, in ms. Default 30 000. */
-  requestTimeoutMs?: number
-  /**
-   * How long `pause()` keeps a machine paused in memory before it goes to
-   * sleep on disk on its own, in seconds (1–3600). Default 300. A paused
-   * machine resumes in milliseconds and counts as running while it waits;
-   * `0` pauses straight to disk.
-   */
-  pauseInMemoryS?: number
-}
+import type { UnoClientOptions } from './metadata.js'
+export type { UnoClientOptions } from './metadata.js'
 
 export class UnoError extends Error {
   constructor(
@@ -111,7 +128,13 @@ export class UnoError extends Error {
   ) {
     super(message)
     this.name = 'UnoError'
+    // The API already waits for a just-destroyed machine to let go of a
+    // volume, so VOLUME_IN_USE means a live machine holds it: retrying
+    // won't help (withVolumeSettle stops on volumeHeld).
+    this.volumeHeld = code === 'VOLUME_IN_USE'
   }
+
+  readonly volumeHeld: boolean
 }
 
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
@@ -294,6 +317,36 @@ export class UnoClient {
     return created
   }
 
+  /** Create a volume: a disk that outlives the machines it is attached to. */
+  async createVolume(req: { name: string; size_gb: number; region?: string }, signal?: AbortSignal): Promise<UnoVolume> {
+    return (await this.request<UnoVolume>('POST', '/api/v1/volumes', req, { accept: [201, 200], signal, timeoutMs: CREATE_TIMEOUT_MS })).body
+  }
+
+  /** A volume by id; `null` when there is none. */
+  async getVolume(id: string | number): Promise<UnoVolume | null> {
+    const { status, body } = await this.request<UnoVolume>('GET', `/api/v1/volumes/${encodeURIComponent(String(id))}`, undefined, {
+      accept: [200, 404],
+    })
+    return status === 404 ? null : body
+  }
+
+  async listVolumes(): Promise<UnoVolume[]> {
+    const { body } = await this.request<{ volumes?: UnoVolume[] }>('GET', '/api/v1/volumes')
+    return body.volumes ?? []
+  }
+
+  /**
+   * Delete a volume; one that is already gone is not an error. The API waits
+   * for the server to let go of a volume whose machine was deleted a moment
+   * ago, and answers 409 VOLUME_IN_USE only while a live machine holds it.
+   */
+  async deleteVolume(id: string | number): Promise<void> {
+    await this.request('DELETE', `/api/v1/volumes/${encodeURIComponent(String(id))}`, undefined, {
+      accept: [200, 204, 404],
+      timeoutMs: CREATE_TIMEOUT_MS,
+    })
+  }
+
   /** The box named exactly `name`, created at or after `since` (ms epoch), if any. */
   async findBoxByName(name: string, since: number): Promise<UnoBox | null> {
     return (await this.listBoxes()).find(b => b.name === name && Date.parse(b.created_at) >= since) ?? null
@@ -383,11 +436,19 @@ export class UnoClient {
     const url = filesUrl(id, path)
     const busyDeadline = Date.now() + BUSY_WAIT_MS
     for (let attempt = 0; ; ) {
+      // Two deadlines instead of a flat 15 min: one until the server answers,
+      // then one sized by the file it announced.
+      const ctl = new AbortController()
+      let timer = setTimeout(() => ctl.abort(fileTimeout('no answer')), FILE_HEAD_TIMEOUT_MS)
       try {
-        const res = await this.send('GET', url, undefined, { contentType: 'application/octet-stream', timeoutMs: FILE_TIMEOUT_MAX_MS })
+        const res = await this.send('GET', url, undefined, { contentType: 'application/octet-stream', timeoutMs: FILE_TIMEOUT_MAX_MS, signal: ctl.signal })
+        clearTimeout(timer)
         if (res.status === 200 && (res.headers.get('content-type') ?? '').startsWith('application/octet-stream')) {
+          const size = Number(res.headers.get('x-uno-file-size') ?? res.headers.get('content-length') ?? NaN)
+          timer = setTimeout(() => ctl.abort(fileTimeout('transfer')), fileTransferTimeoutMs(size))
+          const bytes = Buffer.from(await res.arrayBuffer())
           this.nativeFiles = true
-          return Buffer.from(await res.arrayBuffer())
+          return bytes
         }
         const text = await res.text()
         // A 200 that is not file bytes is the console's web app answering an unknown path.
@@ -405,6 +466,8 @@ export class UnoClient {
         }
         if (attempt >= 4 || !isRetryableFileError(err)) throw err
         await sleep(retryDelayMs(err, attempt++))
+      } finally {
+        clearTimeout(timer)
       }
     }
   }
@@ -418,8 +481,7 @@ export class UnoClient {
   async writeFileNative(id: string | number, path: string, data: Uint8Array, opts: { append?: boolean } = {}): Promise<boolean> {
     if (this.nativeFiles === false || this.noFilesOn.has(String(id))) return false
     const url = filesUrl(id, path) + (opts.append ? '&append=1' : '')
-    // ~1 s per MiB on top of a minute: a slow link must not abort a large file half-way.
-    const timeoutMs = Math.min(FILE_TIMEOUT_MAX_MS, 60_000 + Math.ceil(data.length / (1024 * 1024)) * 1_000)
+    const timeoutMs = fileTransferTimeoutMs(data.length)
     const busyDeadline = Date.now() + BUSY_WAIT_MS
     for (let attempt = 0; ; ) {
       try {
