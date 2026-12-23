@@ -27,6 +27,8 @@ import type {
   CommandResult as PlatformCommandResult,
   PathView,
   SandboxDetail,
+  SandboxGroupOptions,
+  SandboxGroupView,
   SandboxPlan,
   SandboxPlanResponse,
   SandboxProcess,
@@ -100,6 +102,11 @@ export interface PlatformCreateOptions extends CreateInstanceOptions, PlatformRo
   /** Makes the create safe to replay across process restarts. */
   idempotencyKey?: string;
   /**
+   * Place only on a provider that can pause the sandbox: `files` (the
+   * filesystem survives) or `memory` (running processes survive too).
+   */
+  requirePause?: 'files' | 'memory';
+  /**
    * Ports to expose at create, up to 3. Modal, Vercel and Buddy only open
    * ports when a sandbox is created, so `getUrl({ port })` for any other port
    * fails there. Providers that open ports on demand ignore it.
@@ -119,6 +126,31 @@ interface PlatformInstance {
 }
 
 const SANDBOXES = '/api/v1/sandboxes';
+const GROUPS = '/api/v1/sandboxes/groups';
+/** The platform's longest single `wait=ready` hold. */
+const GROUP_WAIT_MS = 25_000;
+const GROUP_DEFAULT_READY_TIMEOUT_MS = 60_000;
+/** Ready members read back as instance handles this many at a time. */
+const GROUP_READ_CONCURRENCY = 8;
+
+async function mapLimited<T, R>(items: readonly T[], limit: number, fn: (item: T) => Promise<R>): Promise<R[]> {
+  const results: R[] = new Array(items.length);
+  let next = 0;
+  await Promise.all(Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (next < items.length) {
+      const index = next++;
+      results[index] = await fn(items[index]);
+    }
+  }));
+  return results;
+}
+
+/** When a platform sandbox's running time runs out; null without a timeout. */
+export function platformDeadline(s: Pick<SandboxDetail, 'createdAt' | 'timeoutMs' | 'pausedAt' | 'pausedMs'>, now = Date.now()): Date | null {
+  if (s.timeoutMs === null) return null;
+  const pausing = s.pausedAt ? Math.max(0, now - Date.parse(s.pausedAt)) : 0;
+  return new Date(Date.parse(s.createdAt) + (s.pausedMs ?? 0) + pausing + s.timeoutMs);
+}
 const CREATE_REQUEST_TIMEOUT_MS = 310_000;
 const CREATE_DEADLINE_MS = 6 * 60_000;
 const CREATE_POLL_MS = 2_000;
@@ -228,22 +260,14 @@ const RESOURCE_ALIASES: Record<string, 'cpus' | 'memoryMb' | 'ephemeralDiskMb'> 
   diskMiB: 'ephemeralDiskMb',
 };
 
-/**
- * Keys consumed by this mapping or handled elsewhere — never resource keys.
- * Includes the universal `CreateInstanceOptions` lifecycle keys every
- * provider receives (metadata, namespace, runtime, …): the platform API has
- * no field for most of them, so they are accepted and not forwarded rather
- * than rejected as if they were malformed resource requests. Truly unknown
- * keys still throw, so typos don't silently vanish.
- */
+/** Keys consumed by this mapping or handled elsewhere — never resource keys. */
 const KNOWN_CREATE_KEYS = new Set([
   'size', 'maxPrice', 'orderType', 'providerOrder', 'secrets', 'disk', 'label',
   'idempotencyKey', 'timeout', 'image', 'templateId', 'snapshotId', 'name',
   'envs', 'signal', 'provider', 'kind', 'type', 'regionClass', 'regionMode',
-  'strategy', 'byok', 'only', 'ignore', 'ports',
-  'metadata', 'namespace', 'directory', 'runtime', 'ephemeral', 'egress',
-  'volumes', 'sizeClass', 'cpuLimit', 'resources', 'launch_parameters',
-  'deploymentPlan', 'vmTier',
+  'strategy', 'byok', 'only', 'ignore', 'ports', 'egress', 'minLifetimeMs', 'requirePause',
+  'metadata', 'namespace', 'directory', 'runtime', 'ephemeral', 'volumes', 'sizeClass',
+  'cpuLimit', 'resources', 'launch_parameters', 'deploymentPlan', 'vmTier',
 ]);
 
 const STRATEGIES: ReadonlySet<string> = new Set(['auto', 'cheapest', 'custom']);
@@ -339,14 +363,12 @@ function buildCreateBody(config: PlatformConfig, options?: CreateInstanceOptions
 
   if (size) body.size = size;
   // Forward provider-native resource selectors instead of silently dropping
-  // them. These are not part of the normalized cpus/memoryMb/diskMb triple but
-  // must reach the platform API verbatim (previously they were rejected).
+  // them (cpuLimit, vmTier, deploymentPlan, launch_parameters, sizeClass).
   for (const key of ['cpuLimit', 'vmTier', 'deploymentPlan', 'launch_parameters', 'sizeClass']) {
     if (opts[key] !== undefined) body[key] = opts[key];
   }
-  // Build the resources object from normalized keys, then merge in any
-  // non-vcpus keys carried under `resources` (provider-native knobs) instead
-  // of dropping them.
+  // Merge normalized resources with any non-vcpus keys carried under
+  // `resources` (provider-native knobs) instead of dropping them.
   const mergedResources: Record<string, unknown> = { ...resources };
   if (opts.resources && typeof opts.resources === 'object') {
     for (const [key, value] of Object.entries(opts.resources as Record<string, unknown>)) {
@@ -369,6 +391,14 @@ function buildCreateBody(config: PlatformConfig, options?: CreateInstanceOptions
   }
 
   if (opts.timeout !== undefined) body.timeoutMs = opts.timeout;
+  // The platform only places the sandbox on a provider that can keep it running this long.
+  if (opts.minLifetimeMs !== undefined) body.minLifetimeMs = opts.minLifetimeMs;
+  if (opts.requirePause !== undefined) {
+    if (opts.requirePause !== 'files' && opts.requirePause !== 'memory') {
+      throw invalidArgument('requirePause must be "files" or "memory"');
+    }
+    body.requirePause = opts.requirePause;
+  }
   const image = opts.image ?? opts.templateId;
   if (image !== undefined) body.image = image;
   /** Provider instance type, forwarded verbatim (Agent37 `default`/`performance`/`vm`). */
@@ -380,6 +410,11 @@ function buildCreateBody(config: PlatformConfig, options?: CreateInstanceOptions
   if (label !== undefined) body.label = label;
   if (opts.secrets !== undefined) body.secrets = opts.secrets;
   if (opts.disk !== undefined) body.disk = opts.disk;
+
+  // The factory starts the egress router itself after create; the platform
+  // only records that one was asked for, so getById knows to look for it.
+  // Never the injector URL or token.
+  if (opts.egress && typeof opts.egress === 'object') body.egress = true;
 
   body.idempotencyKey = opts.idempotencyKey ?? `sdk-create:${randomUUID()}`;
   return body;
@@ -617,6 +652,60 @@ export const platform = defineProvider<PlatformInstance, PlatformConfig>({
         return settleDryRunResponse(res, (id) => destroySandbox(client, id));
       },
 
+      createGroup: async (config: PlatformConfig, options: CreateInstanceOptions & SandboxGroupOptions) => {
+        const { count, spares, readyTimeoutMs, deadlineMs, maxAttempts, ...createOptions } = options;
+        const client = await resolveClient(config);
+        const body: Record<string, unknown> = {
+          ...buildCreateBody(config, createOptions),
+          count,
+          ...(spares === undefined ? {} : { spares }),
+          ...(readyTimeoutMs === undefined ? {} : { readyTimeoutMs }),
+          ...(deadlineMs === undefined ? {} : { deadlineMs }),
+          ...(maxAttempts === undefined ? {} : { maxAttempts }),
+        };
+        const signal = createOptions.signal;
+        // The minted idempotency key makes a retried POST return the same group.
+        let { group } = await request(
+          () => client.post<{ group: SandboxGroupView }>(GROUPS, body, { signal }),
+          true,
+        );
+        const groupId = group.id;
+        try {
+          // The barrier: each read holds up to 25s; the server gives up by its
+          // own deadline, so allow a minute beyond it.
+          const until = Date.now() + (deadlineMs ?? readyTimeoutMs ?? GROUP_DEFAULT_READY_TIMEOUT_MS) + 60_000;
+          while (group.state === 'starting' && Date.now() < until) {
+            const waitMs = String(Math.max(0, Math.min(GROUP_WAIT_MS, until - Date.now())));
+            group = (await request(
+              () => client.get<{ group: SandboxGroupView }>(`${GROUPS}/${groupId}`, { wait: 'ready', waitMs }, { signal }),
+              true,
+            )).group;
+          }
+          const details = await mapLimited(group.sandboxes, GROUP_READ_CONCURRENCY, (summary) => request(
+            () => client.get<{ sandbox: SandboxDetail }>(`${SANDBOXES}/${summary.id}`, undefined, { signal }),
+            true,
+          ));
+          return {
+            group,
+            instances: details.map(({ sandbox }) => ({
+              instance: toInstance(sandbox, client, createOptions.envs, createOptions.timeout),
+              instanceId: sandbox.id,
+            })),
+          };
+        } catch (error) {
+          // The group exists and bills, but the caller never gets its handle:
+          // release it rather than leave every box running, and say which it was.
+          await request(() => client.del(`${GROUPS}/${groupId}`), true).catch(() => undefined);
+          if (error && typeof error === 'object') (error as { groupId?: string }).groupId = groupId;
+          throw error;
+        }
+      },
+
+      releaseGroup: async (config: PlatformConfig, groupId: string) => {
+        const client = await resolveClient(config);
+        return (await request(() => client.del<{ group: SandboxGroupView }>(`${GROUPS}/${groupId}`), true)).group;
+      },
+
       getById: async (config: PlatformConfig, instanceId: string) => {
         const client = await resolveClient(config);
         try {
@@ -657,6 +746,60 @@ export const platform = defineProvider<PlatformInstance, PlatformConfig>({
       destroy: async (config: PlatformConfig, instanceId: string) => {
         await destroySandbox(await resolveClient(config), instanceId);
       },
+
+      // The platform routes each create to a provider whose lifetime fits
+      // (`minLifetimeMs`) and enforces `timeout` itself.
+      lifetime: { routed: true },
+      commandLimit: { routed: true },
+      // `/extend` sets the new total timeout (running time, paused time excluded), so
+      // re-read the current one and add `ms`: the deadline moves `ms` later. A
+      // sandbox without a timeout has no deadline to move.
+      extendLifetime: async (inst: PlatformInstance, ms: number) => {
+        const { sandbox } = await request(
+          () => inst.client.get<{ sandbox: SandboxDetail }>(`${SANDBOXES}/${inst.id}`),
+          true,
+        );
+        inst.detail = sandbox;
+        if (sandbox.timeoutMs === null) return;
+        const res = await request(
+          () => inst.client.post<{ sandbox: SandboxDetail }>(`${SANDBOXES}/${inst.id}/extend`, {
+            timeoutMs: sandbox.timeoutMs! + Math.ceil(ms),
+          }),
+          false,
+        );
+        if (res?.sandbox) inst.detail = res.sandbox;
+      },
+
+      // Deadline = creation + paused time + timeout (running time only). While
+      // paused the clock is stopped, so this is when it would end if resumed now.
+      getExpiresAt: async (inst: PlatformInstance) => {
+        const { sandbox } = await request(
+          () => inst.client.get<{ sandbox: SandboxDetail }>(`${SANDBOXES}/${inst.id}`),
+          true,
+        );
+        inst.detail = sandbox;
+        return platformDeadline(sandbox);
+      },
+
+      // The platform pauses on the provider it placed the sandbox on. Processes
+      // survive only where that provider keeps memory: create with
+      // `requirePause: 'memory'` to be placed on one.
+      pause: async (inst: PlatformInstance) => {
+        const res = await request(
+          () => inst.client.post<{ sandbox: SandboxDetail }>(`${SANDBOXES}/${inst.id}/pause`, {}),
+          false,
+        );
+        if (res?.sandbox) inst.detail = res.sandbox;
+      },
+      resume: async (inst: PlatformInstance) => {
+        const res = await request(
+          () => inst.client.post<{ sandbox: SandboxDetail }>(`${SANDBOXES}/${inst.id}/resume`, {}),
+          false,
+        );
+        if (res?.sandbox) inst.detail = res.sandbox;
+        return inst;
+      },
+      pauseCapabilities: { memory: false, createOptions: { requirePause: 'files' } },
 
       runCommand: async (inst: PlatformInstance, command: string, options?: RunCommandOptions): Promise<CommandResult> => {
         if (options?.background) {
@@ -763,6 +906,10 @@ export const platform = defineProvider<PlatformInstance, PlatformConfig>({
           throw error;
         }
       },
+
+      // The platform records whether the create asked for the egress router;
+      // null/absent (older rows or platforms) stays unknown, so getById probes.
+      egressRequested: (inst: PlatformInstance) => (inst.detail.egress === false ? false : undefined),
 
       filesystem: {
         readFile: async (inst: PlatformInstance, path: string): Promise<string> => {

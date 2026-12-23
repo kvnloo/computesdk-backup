@@ -9,7 +9,6 @@
 import type {
   CreateInstanceOptions,
   FileEntry,
-  FileWrite,
   RunCommandOptions,
   InstanceFileSystem,
   Provider,
@@ -32,6 +31,8 @@ import type {
   SnapshotCapabilities,
   PauseCapabilities,
   LifetimeCapabilities,
+  DeclaredLifetime,
+  DeclaredCommandLimit,
   CreateVolumeOptions,
   ListVolumesOptions,
   ProcessRuntimeOptions,
@@ -52,9 +53,10 @@ import { ShellFileSystem } from './shell-filesystem';
 import { InstanceSizeError, hasInstanceSizeRequest, validateInstanceSizeOptions, type InstanceSizeManager, type InstanceSizeMetadata } from '../sizes';
 import { applyInstanceSizePatch, createInstanceSizeManager, type InstanceSizeResolver } from './sizes.js';
 import { getRegionRequest, resolveRegionRequest, type RegionManager, type RegionPlacement } from '../regions';
+import { resolveLifetimeOptions, validateExtendMs } from '../lifetime';
 import { applyRegionPatch, createRegionManager, type RegionResolver } from './regions.js';
 import { applyCreateOptionsDeclaration, type CreateOptionsDeclaration } from './create-options.js';
-import type { SandboxPlan } from '../router/types.js';
+import type { SandboxGroupOptions, SandboxGroupView, SandboxPlan } from '../router/types.js';
 
 type DaemonStreamState = {
   token: string;
@@ -136,12 +138,6 @@ function emitMissingOutput(
  * to the stream (before truncation), so the undelivered tail is the last
  * `totalBytes - seen.bytes` bytes of the current buffer — correct even when
  * the buffer was truncated or is identical to the previous snapshot.
- *
- * The tail start is aligned back to a UTF-8 character boundary: when a
- * multi-byte character straddled the previous snapshot, its first bytes were
- * already counted in `seen.bytes` but could not be emitted then (the daemon
- * withholds the incomplete character), so slicing exactly at the byte offset
- * would cut the completed character in half and emit replacement characters.
  */
 export function emitProcessDiff(
   seen: { bytes: number },
@@ -154,15 +150,13 @@ export function emitProcessDiff(
   seen.bytes = totalBytes;
   if (newBytes <= 0 || !emit) return;
   const buf = Buffer.from(buffer, 'utf8');
+  // Align the tail start back to the leading byte of a multi-byte UTF-8
+  // character so we never split one across two emits (which would surface as
+  // replacement characters).
   let start = Math.max(0, buf.length - newBytes);
-  // Walk back over continuation bytes (10xxxxxx) to the character's leading
-  // byte, so a character split across snapshots is emitted whole once its
-  // remaining bytes arrive. Bounded: UTF-8 sequences are at most 4 bytes.
-  for (let steps = 0; start > 0 && steps < 3 && (buf[start]! & 0xc0) === 0x80; steps++) {
-    start--;
-  }
-  const text = buf.subarray(start).toString('utf8');
-  if (text) emit(text);
+  while (start > 0 && start < buf.length && (buf[start] & 0xc0) === 0x80) start -= 1;
+  const chunk = buf.subarray(start).toString('utf8');
+  if (chunk) emit(chunk);
 }
 
 function parseSseDataLines(raw: string): string[] {
@@ -326,6 +320,17 @@ export interface InstanceMethods<TInstance = any, TConfig = any> {
    * the ComputeSDK platform router implements it.
    */
   plan?: (config: TConfig, options?: CreateInstanceOptions) => Promise<SandboxPlan>;
+  /**
+   * Optional: create `count` instances together and return once they are
+   * ready (or the group gives up). Only the ComputeSDK platform router
+   * implements it (`POST /api/v1/sandboxes/groups`).
+   */
+  createGroup?: (config: TConfig, options: CreateInstanceOptions & SandboxGroupOptions) => Promise<{
+    group: SandboxGroupView;
+    instances: InstanceLifecycleResult<TInstance>[];
+  }>;
+  /** Releases a group: every instance it started is destroyed. */
+  releaseGroup?: (config: TConfig, groupId: string) => Promise<SandboxGroupView>;
 
   // Instance operations
   runCommand: (instance: TInstance, command: string, options?: RunCommandOptions) => Promise<CommandResult>;
@@ -379,13 +384,39 @@ export interface InstanceMethods<TInstance = any, TConfig = any> {
   resume?: (instance: TInstance) => Promise<TInstance | void>;
   pauseCapabilities?: PauseCapabilities;
 
-  /** How long instances may live. `extendable` is derived from `extendLifetime`. */
-  lifetime?: Omit<LifetimeCapabilities, 'extendable'>;
-  /** Optional native lifetime extension, exposed as `instance.extendLifetime(ms)`. */
+  /**
+   * The configured running interval: `maxMs`, `unbounded`, or `unknown`.
+   * `extendable` is derived
+   * from `extendLifetime`. An undeclared or unknown limit never qualifies for
+   * `minLifetimeMs`.
+   */
+  lifetime?: DeclaredLifetime;
+  /** How long one foreground command can run (`maxMs`, `unbounded`, `unknown`); a declaration only. */
+  commandLimit?: DeclaredCommandLimit;
+  /**
+   * Optional native lifetime extension, exposed as `instance.extendLifetime(ms)`.
+   * Moves the instance's current deadline `ms` later (passed to the provider as
+   * is); never shortens it, and leaves an instance without a deadline as it is.
+   * Requires `getExpiresAt`.
+   */
   extendLifetime?: (instance: TInstance, ms: number) => Promise<void>;
+  /**
+   * The instance's current deadline, read fresh from the vendor: `null` when it
+   * has none. Exposed as `instance.getExpiresAt()`; required with
+   * `extendLifetime`, so a caller can compute how far to extend.
+   */
+  getExpiresAt?: (instance: TInstance) => Promise<Date | null>;
 
   // Optional provider-specific typed getInstance method
   getInstance?: (instance: TInstance) => TInstance;
+
+  /**
+   * Optional: whether an egress router was ever requested for this instance,
+   * for providers that record it (the platform's `sandbox.egress`). `false`
+   * lets `getById` skip probing the instance for the router's pointer file;
+   * `undefined`, or no method, means unknown, so it probes.
+   */
+  egressRequested?: (instance: TInstance) => boolean | undefined;
 
   // Optional filesystem methods
   filesystem?: {
@@ -490,18 +521,6 @@ class SupportedFileSystem<TInstance> implements InstanceFileSystem {
   async remove(path: string): Promise<void> {
     return this.methods.remove(this.instance, path, this.allMethods.runCommand);
   }
-
-  async writeFileMany(files: FileWrite[]): Promise<void> {
-    await Promise.all(files.map(({ path, content }) => this.writeFile(path, content)));
-  }
-
-  async readFileMany(paths: string[]): Promise<string[]> {
-    return Promise.all(paths.map((path) => this.readFile(path)));
-  }
-
-  async deleteFileMany(paths: string[]): Promise<void> {
-    await Promise.all(paths.map((path) => this.remove(path)));
-  }
 }
 
 
@@ -531,6 +550,8 @@ class GeneratedInstance<TInstance = any> implements ProviderInstance<TInstance> 
   readonly resume?: () => Promise<void>;
   /** Present only when the provider implements lifetime extension. */
   readonly extendLifetime?: (ms: number) => Promise<void>;
+  /** Present whenever `extendLifetime` is. */
+  readonly getExpiresAt?: () => Promise<Date | null>;
   private daemonStreamState?: DaemonStreamState;
   /** Which runtime serves streaming `runCommand` and `startProcess`. */
   readonly processRuntime: { streaming: ProcessTier; processes: ProcessTier };
@@ -590,7 +611,13 @@ class GeneratedInstance<TInstance = any> implements ProviderInstance<TInstance> 
     }
     if (methods.extendLifetime) {
       const extend = methods.extendLifetime.bind(methods);
-      this.extendLifetime = (ms) => extend(this.instance, ms);
+      this.extendLifetime = async (ms) => {
+        await extend(this.instance, validateExtendMs(ms));
+      };
+    }
+    if (methods.getExpiresAt) {
+      const expiresAt = methods.getExpiresAt.bind(methods);
+      this.getExpiresAt = () => expiresAt(this.instance);
     }
   }
 
@@ -1167,7 +1194,10 @@ function abortPromise(signal?: AbortSignal): Promise<never> {
 class GeneratedInstanceManager<TInstance, TConfig> implements ProviderInstanceManager<TInstance> {
   readonly pause?: PauseCapabilities;
   readonly lifetime?: LifetimeCapabilities;
+  readonly commandLimit?: DeclaredCommandLimit;
   readonly plan?: (options?: CreateInstanceOptions) => Promise<SandboxPlan>;
+  readonly createGroup?: (options: CreateInstanceOptions & SandboxGroupOptions) => Promise<{ group: SandboxGroupView; instances: ProviderInstance<TInstance>[] }>;
+  readonly releaseGroup?: (groupId: string) => Promise<SandboxGroupView>;
   constructor(
     private config: TConfig,
     private providerName: string,
@@ -1179,8 +1209,22 @@ class GeneratedInstanceManager<TInstance, TConfig> implements ProviderInstanceMa
     if (methods.pause && methods.resume) {
       this.pause = methods.pauseCapabilities ?? { memory: false };
     }
+    if (methods.lifetime?.unbounded && methods.lifetime.maxMs !== undefined) {
+      throw new Error(`${providerName}: lifetime declares both maxMs and unbounded; a provider has a limit or it doesn't`);
+    }
+    if (methods.extendLifetime && !methods.getExpiresAt) {
+      throw new Error(`${providerName}: extendLifetime needs getExpiresAt, so callers can tell how far to extend`);
+    }
+    if (methods.lifetime?.routed && (methods.lifetime.maxMs !== undefined || methods.lifetime.unbounded)) {
+      throw new Error(`${providerName}: a routed lifetime declares no maxMs or unbounded of its own`);
+    }
+    if (methods.commandLimit) {
+      const kinds = ['maxMs', 'unbounded', 'routed', 'unknown'].filter((k) => (methods.commandLimit as Record<string, unknown>)[k] !== undefined);
+      if (kinds.length !== 1) throw new Error(`${providerName}: commandLimit declares exactly one of maxMs / unbounded / routed / unknown`);
+      this.commandLimit = methods.commandLimit;
+    }
     if (methods.lifetime || methods.extendLifetime) {
-      this.lifetime = { ...methods.lifetime, extendable: !!methods.extendLifetime };
+      this.lifetime = { ...(methods.lifetime as Omit<LifetimeCapabilities, 'extendable'> | undefined), extendable: !!methods.extendLifetime };
     }
     const plan = methods.plan;
     if (plan) {
@@ -1188,6 +1232,17 @@ class GeneratedInstanceManager<TInstance, TConfig> implements ProviderInstanceMa
         return plan(this.config, this.prepareCreate(options).options);
       };
     }
+    const createGroup = methods.createGroup;
+    if (createGroup) {
+      this.createGroup = async (options: CreateInstanceOptions & SandboxGroupOptions) => {
+        // The members are ordinary creates: the same size and region resolution.
+        const prepared = this.prepareCreate(options).options as CreateInstanceOptions & SandboxGroupOptions;
+        const { group, instances } = await createGroup(this.config, prepared);
+        return { group, instances: instances.map((result) => this.wrap(result)) };
+      };
+    }
+    const releaseGroup = methods.releaseGroup;
+    if (releaseGroup) this.releaseGroup = (groupId: string) => releaseGroup(this.config, groupId);
   }
 
   private wrap(result: InstanceLifecycleResult<TInstance>): GeneratedInstance<TInstance> {
@@ -1213,6 +1268,7 @@ class GeneratedInstanceManager<TInstance, TConfig> implements ProviderInstanceMa
     const standardRequest = hasInstanceSizeRequest(options);
     if (standardRequest) validateInstanceSizeOptions(options!);
     throwIfAborted(options?.signal);
+    options = resolveLifetimeOptions(this.providerName, this.lifetime, options);
     let sizing: InstanceSizeMetadata | undefined;
     if (standardRequest && options) {
       const resolution = this.providerInstance.sizes!.resolve(options.sizeClass!, options);
@@ -1311,8 +1367,12 @@ class GeneratedInstanceManager<TInstance, TConfig> implements ProviderInstanceMa
     const instance = this.wrap(result);
     // Reattach a running router's info; nothing to read if none ever ran.
     // Only via a native file API: the shell fallback would turn every getById
-    // into command execs on the box.
-    if (this.methods.filesystem) {
+    // into command execs on the box. A provider that records no router was
+    // requested skips the read entirely.
+    if (
+      this.methods.filesystem &&
+      this.methods.egressRequested?.(normalizeInstanceResult(result).instance) !== false
+    ) {
       instance.egress = await readInstanceEgress(instance).catch(() => undefined);
     }
     return instance;
@@ -1500,3 +1560,5 @@ export function defineProvider<TInstance, TConfig = any, TTemplate = any, TSnaps
     return new GeneratedProvider(config, providerConfig);
   };
 }
+
+
