@@ -783,9 +783,11 @@ describe('pause/resume and snapshot capabilities', () => {
 
   it('wires lifetime extension and derives extendable', async () => {
     const extendLifetime = vi.fn().mockResolvedValue(undefined)
+    const deadline = new Date('2026-12-17T15:00:00Z')
+    const getExpiresAt = vi.fn().mockResolvedValue(deadline)
     const provider = defineProvider({
       name: 'mock',
-      methods: { sandbox: { ...base(), lifetime: { defaultMs: 300000, maxMs: 86400000 }, extendLifetime } },
+      methods: { sandbox: { ...base(), lifetime: { defaultMs: 300000, maxMs: 86400000 }, extendLifetime, getExpiresAt } },
     })({})
     expect(provider.sandbox.lifetime).toEqual({ defaultMs: 300000, maxMs: 86400000, extendable: true })
     const instance = await provider.sandbox.create()
