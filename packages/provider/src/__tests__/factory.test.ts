@@ -859,7 +859,7 @@ describe('filesystem batching', () => {
     const { sandbox, files, write } = memoryProvider()
     const instance = await sandbox
 
-    await instance.filesystem.writeFileMany([
+    await instance.filesystem.writeFileMany!([
       { path: '/a.txt', content: 'alpha' },
       { path: '/nested/b.txt', content: 'beta' },
     ])
@@ -872,12 +872,12 @@ describe('filesystem batching', () => {
   it('reads every file and keeps the caller order when reads finish out of order', async () => {
     const { sandbox } = memoryProvider({ delayFor: (path) => (path === '/slow.txt' ? 20 : 0) })
     const instance = await sandbox
-    await instance.filesystem.writeFileMany([
+    await instance.filesystem.writeFileMany!([
       { path: '/slow.txt', content: 'slow' },
       { path: '/fast.txt', content: 'fast' },
     ])
 
-    await expect(instance.filesystem.readFileMany(['/slow.txt', '/fast.txt'])).resolves.toEqual(['slow', 'fast'])
+    await expect(instance.filesystem.readFileMany!(['/slow.txt', '/fast.txt'])).resolves.toEqual(['slow', 'fast'])
   })
 
   it('rejects the batch with the first failure', async () => {
@@ -885,18 +885,18 @@ describe('filesystem batching', () => {
     const instance = await sandbox
     await instance.filesystem.writeFile('/a.txt', 'alpha')
 
-    await expect(instance.filesystem.readFileMany(['/a.txt', '/missing.txt'])).rejects.toThrow(/ENOENT.*missing\.txt/)
+    await expect(instance.filesystem.readFileMany!(['/a.txt', '/missing.txt'])).rejects.toThrow(/ENOENT.*missing\.txt/)
   })
 
   it('deletes every path in one call', async () => {
     const { sandbox, files, remove } = memoryProvider()
     const instance = await sandbox
-    await instance.filesystem.writeFileMany([
+    await instance.filesystem.writeFileMany!([
       { path: '/a.txt', content: 'alpha' },
       { path: '/b.txt', content: 'beta' },
     ])
 
-    await instance.filesystem.deleteFileMany(['/a.txt', '/b.txt'])
+    await instance.filesystem.deleteFileMany!(['/a.txt', '/b.txt'])
 
     expect(files.size).toBe(0)
     expect(remove).toHaveBeenCalledTimes(2)
@@ -906,11 +906,12 @@ describe('filesystem batching', () => {
     const { sandbox, read, write, remove } = memoryProvider()
     const instance = await sandbox
 
-    await expect(instance.filesystem.writeFileMany([])).resolves.toBeUndefined()
-    await expect(instance.filesystem.readFileMany([])).resolves.toEqual([])
-    await expect(instance.filesystem.deleteFileMany([])).resolves.toBeUndefined()
+    await expect(instance.filesystem.writeFileMany!([])).resolves.toBeUndefined()
+    await expect(instance.filesystem.readFileMany!([])).resolves.toEqual([])
+    await expect(instance.filesystem.deleteFileMany!([])).resolves.toBeUndefined()
     expect(read).not.toHaveBeenCalled()
     expect(write).not.toHaveBeenCalled()
     expect(remove).not.toHaveBeenCalled()
   })
 })
+

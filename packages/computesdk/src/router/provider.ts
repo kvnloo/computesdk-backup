@@ -338,7 +338,24 @@ function buildCreateBody(config: PlatformConfig, options?: CreateInstanceOptions
   }
 
   if (size) body.size = size;
-  if (hasResources) body.resources = resources;
+  // Forward provider-native resource selectors instead of silently dropping
+  // them. These are not part of the normalized cpus/memoryMb/diskMb triple but
+  // must reach the platform API verbatim (previously they were rejected).
+  for (const key of ['cpuLimit', 'vmTier', 'deploymentPlan', 'launch_parameters', 'sizeClass']) {
+    if (opts[key] !== undefined) body[key] = opts[key];
+  }
+  // Build the resources object from normalized keys, then merge in any
+  // non-vcpus keys carried under `resources` (provider-native knobs) instead
+  // of dropping them.
+  const mergedResources: Record<string, unknown> = { ...resources };
+  if (opts.resources && typeof opts.resources === 'object') {
+    for (const [key, value] of Object.entries(opts.resources as Record<string, unknown>)) {
+      if (key === 'vcpus') continue;
+      if (value === undefined) continue;
+      mergedResources[key] = value;
+    }
+  }
+  if (Object.keys(mergedResources).length > 0) body.resources = mergedResources;
 
   const maxPrice = opts.maxPrice ?? config.defaults?.maxPrice;
   if (maxPrice) body.maxPrice = maxPrice;

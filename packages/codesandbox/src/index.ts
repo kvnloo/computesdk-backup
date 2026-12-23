@@ -82,6 +82,8 @@ interface SandboxState {
   client?: Promise<SandboxClient>;
   /** Cached preview token for private sandboxes, minted on first getUrl. */
   hostToken?: HostToken;
+  /** Cached privacy classification, so getUrl doesn't re-fetch on every call. */
+  privacy?: 'public' | 'private';
 }
 
 const states = new WeakMap<CodesandboxNativeSandbox, SandboxState>();
@@ -427,8 +429,13 @@ export const codesandbox = defineProvider<CodesandboxSandbox, CodesandboxConfig,
         const publicUrl = `${protocol}://${sandbox.id}-${options.port}.csb.app`;
         if (!state?.sdk) return publicUrl;
         try {
-          const info = await state.sdk.sandboxes.get(sandbox.id);
-          if (info.privacy !== 'private') return publicUrl;
+          // Cache the privacy classification so we don't call sandboxes.get on
+          // every getUrl (including for public sandboxes).
+          if (state.privacy === undefined) {
+            const info = await state.sdk.sandboxes.get(sandbox.id);
+            state.privacy = info.privacy === 'private' ? 'private' : 'public';
+          }
+          if (state.privacy !== 'private') return publicUrl;
           let token = state.hostToken;
           if (!token || (token.expiresAt && token.expiresAt.getTime() <= Date.now() + 60_000)) {
             token = await state.sdk.hosts.createToken(sandbox.id, {

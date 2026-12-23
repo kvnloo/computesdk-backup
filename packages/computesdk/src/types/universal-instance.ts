@@ -293,17 +293,28 @@ export interface InstanceFileSystem {
    * rejects with the first failure; a rejection rejects the batch, so treat
    * files that already finished as written.
    */
-  writeFileMany(files: FileWrite[]): Promise<void>;
   /**
-   * Read several files at once. Results keep the input order. The reads run
-   * concurrently and the promise rejects with the first failure.
+   * Write several files at once. Optional: implementations that omit it are
+   * given a default by the SDK that fans out to {@link writeFile}. The writes
+   * run concurrently and the promise rejects with the first failure; a
+   * rejection rejects the batch, so treat files that already finished as
+   * written.
    */
-  readFileMany(paths: string[]): Promise<string[]>;
+  writeFileMany?(files: FileWrite[]): Promise<void>;
   /**
-   * Remove several paths at once, recursively, like {@link remove}. The
-   * removals run concurrently and the promise rejects with the first failure.
+   * Read several files at once. Optional: implementations that omit it are
+   * given a default by the SDK that fans out to {@link readFile}. Results keep
+   * the input order. The reads run concurrently and the promise rejects with
+   * the first failure.
    */
-  deleteFileMany(paths: string[]): Promise<void>;
+  readFileMany?(paths: string[]): Promise<string[]>;
+  /**
+   * Remove several paths at once, recursively, like {@link remove}. Optional:
+   * implementations that omit it are given a default by the SDK that fans out
+   * to {@link remove}. The removals run concurrently and the promise rejects
+   * with the first failure.
+   */
+  deleteFileMany?(paths: string[]): Promise<void>;
 }
 
 /**
