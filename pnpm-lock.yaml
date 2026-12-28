@@ -2965,8 +2965,8 @@ importers:
         specifier: workspace:*
         version: link:../provider
       '@miosa/sdk':
-        specifier: ^3.17.0
-        version: 3.17.0(@anthropic-ai/sdk@1.17.0(zod@4.6.7))(bufferutil@4.1.0)(utf-8-validate@6.0.6)
+        specifier: ^3.20.0
+        version: 3.20.0(@anthropic-ai/sdk@1.17.0(zod@4.6.7))(bufferutil@4.1.0)(utf-8-validate@6.0.6)
       computesdk:
         specifier: workspace:*
         version: link:../computesdk
@@ -6506,8 +6506,8 @@ packages:
   '@microsoft/kiota-serialization-text@1.0.0-preview.92':
     resolution: {integrity: sha512-1FHYgw0ZyQX6Tv0Y5JmES1j+D8Tlk5r01xtq37zoAr7RcfEzoWzV9fvYhCXbleKbofE+ozJ70tp0667UdLkAKQ==}
 
-  '@miosa/sdk@3.17.0':
-    resolution: {integrity: sha512-TbStgdIGdhbRMixGEV2M4s8xaR36RHydtRbUTQTIecpDt/s2MK0ZlW8HL/xZMY9n0MwKLzjXqazZHP/9UhD4ow==}
+  '@miosa/sdk@3.20.0':
+    resolution: {integrity: sha512-zNALc9tHJ8DJXVqFvnYzb2t/1ZvwwVWPYUsqDms6R2ZTlsX32xrCo3KiVtkUssvTd6RPsrBS3an3j08kQvrftA==}
     engines: {node: '>=18.0.0'}
     peerDependencies:
       '@anthropic-ai/sdk': '>=0.133.0'
@@ -14254,7 +14254,7 @@ snapshots:
       '@microsoft/kiota-abstractions': 1.0.0-preview.97
       tslib: 2.9.1
 
-  '@miosa/sdk@3.17.0(@anthropic-ai/sdk@1.17.0(zod@4.6.7))(bufferutil@4.1.0)(utf-8-validate@6.0.6)':
+  '@miosa/sdk@3.20.0(@anthropic-ai/sdk@1.17.0(zod@4.6.7))(bufferutil@4.1.0)(utf-8-validate@6.0.6)':
     optionalDependencies:
       '@anthropic-ai/sdk': 1.17.0(zod@4.6.7)
       undici: 6.29.1
