@@ -337,6 +337,10 @@ export const beam = defineProvider<SandboxInstance, BeamConfig>({
             sandboxConfig.keepWarmSeconds = lifetimeSeconds(lifetimeMs);
           }
 
+          // Sandboxes run in VMs. A pool runs either VMs or containers and not
+          // every GPU is offered in a VM, so choosing one leaves this to Beam.
+          if (!sandboxConfig.pool && !sandboxConfig.gpu) sandboxConfig.useVm ??= true;
+
           if (runtime === 'node' && !sandboxConfig.image) {
             // Full image, not -slim: sandboxes are expected to run tooling
             // like git that the slim variant strips. dockerEnabled alone
